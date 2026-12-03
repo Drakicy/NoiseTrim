@@ -33,10 +33,10 @@ Upload the archive and its `.sha256` file from `dist/` to the shared draft. Test
 
 ## Windows x64
 
-Download the Windows x64 `.exe` and double-click it to open NoiseTrim. It targets x64 Windows 10 build 19041 and later, including Windows 11. Keep the executable at a fixed path if you use **Start with the system**. For use as a microphone in other apps, install a virtual audio cable and select its playback device in NoiseTrim. [VB-CABLE download](https://vb-audio.com/Cable/)
+Download the Windows x64 `.exe` and double-click it to open NoiseTrim. It targets x64 Windows 10 build 19041 and later, including Windows 11. Keep the executable at a fixed path if you use **Start with the system**. To route audio into other apps, choose a virtual audio cable's playback device in NoiseTrim.
 
 1. Run **Build Windows executable** in GitHub Actions and download the executable artifact.
-2. Launch it on Windows x64 and test routing with an installed virtual audio cable. Choose the cable's playback device in NoiseTrim and record from its paired recording device. With VB-CABLE, the playback device is **CABLE Input** and the recording device is **CABLE Output**.
+2. Launch it on Windows x64 and test routing with a virtual audio cable. Choose the cable's playback device in NoiseTrim and record from its paired recording device.
 3. Use the shared `v<version>` draft targeting the build run's commit. Run **Build Windows executable** again with that successful run ID in `draft_from_run` to attach the executable and its SHA-256 checksum. Keep the `-windows-x64.exe` suffix so NoiseTrim recognizes the update.
 4. Publish the draft once the Linux and Windows files and their checksums are attached.
 
