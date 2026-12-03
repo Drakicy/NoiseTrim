@@ -31,6 +31,28 @@ Choose **None** under **Listener device** to process continuously while **On**. 
 
 Switch each stage on or off independently. The graphs show input and output levels over time, and the output meter shows the level sent to the selected device. **Input gain** and **Output gain** adjust levels before and after processing in whole-decibel steps.
 
+## Signal processing
+
+NoiseTrim converts microphone input to mono at 48 kHz and processes it in 10 ms blocks. The low-cut signal feeds two paths. DeepFilterNet cleans the audio, and Silero detects speech to control the gate on the cleaned output.
+
+```mermaid
+flowchart LR
+    Mic["Microphone"] --> In["Input gain"] --> Low["Low-cut filter"]
+    Low --> DF["DeepFilterNet 3"] --> Gate["Voice isolation gate"]
+    Low --> VAD["Silero VAD (16 kHz)"]
+    VAD -->|Speech probability| Gate
+    Gate --> Out["Output gain"] --> Device["Selected output"]
+```
+
+1. **Input gain** adjusts the signal before filtering. The range is −24 to +24 dB in 1 dB steps, with 0 dB by default.
+2. **Low-cut filter** applies a second-order Butterworth high-pass filter with a 12 dB/octave roll-off. The default cutoff is 80 Hz and can be set from 40 to 200 Hz.
+3. **Noise reduction** runs DeepFilterNet 3 at 48 kHz. A peak-limited boost brings quiet input toward −30 dBFS RMS, and NoiseTrim reverses the boost after the model's 30 ms delay. **Strength** sets the attenuation limit. At 0 dB, the signal bypasses enhancement. At the 100 dB default, the model runs at full strength. Intermediate values mix in a delay-aligned copy of the input. [DeepFilterNet on GitHub](https://github.com/Rikorose/DeepFilterNet/tree/d375b2d8309e0935d165700c91da9de862a99c31)
+4. **Speech detection** takes the low-cut signal before denoising. A 63-tap low-pass filter converts this branch from 48 to 16 kHz, and a peak-limited boost brings quiet detector input toward −32 dBFS RMS. Silero VAD v6.2.1 estimates speech probability every 32 ms from 512 new samples, 64 samples of preceding audio, and its recurrent state. The detector's boost only applies to this branch. [Silero VAD on GitHub](https://github.com/snakers4/silero-vad/tree/7e30209a3e901f9842f81b225f3e93d8199902b1)
+5. **Voice isolation gate** opens the cleaned audio when speech probability reaches the threshold, which defaults to 60% and ranges from 20% to 85%. While open, it stays active down to 15 percentage points below the opening threshold. Gain rises over 15 ms. **Speech hold** keeps the gate open through short gaps for 200 ms by default and can be set from 80 to 500 ms. A 100 ms fade follows the hold.
+6. **Output gain** adjusts the gated signal from −24 to +24 dB in 1 dB steps, with 0 dB by default. Output samples are limited to full scale and resampled to the playback device's rate as needed.
+
+The chain buffers audio for 100 ms, including 30 ms for denoising and 70 ms before the gate. That delay gives speech detection time to open the gate at the start of a phrase and stays constant when stages are bypassed. Audio devices and playback buffering can add latency.
+
 ## App settings
 
 - **Start with the system** opens NoiseTrim when you sign in.
