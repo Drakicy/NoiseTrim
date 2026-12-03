@@ -550,7 +550,7 @@ impl Worker {
                         let output = Output::open(routing.destination()?, self.meters.clone())?;
                         let capture = Active::new(
                             device(input, true)?,
-                            template.clone(),
+                            template.for_capture(self.controls.load().gate),
                             self.meters.clone(),
                         )?;
                         active = Some((capture, output));
@@ -570,8 +570,15 @@ impl Worker {
             }
 
             if let Some((capture, output)) = &mut active {
+                let params = self.controls.load();
+                if capture.pipeline.needs_gate_buffer(params.gate) {
+                    // Reopen the streams to prime lookahead before applying the gate.
+                    active = None;
+                    check_at = Instant::now();
+                    continue;
+                }
                 output.check()?;
-                if capture.tick(&self.controls, &self.meters, &mut self.telemetry, |audio| {
+                if capture.tick(params, &self.meters, &mut self.telemetry, |audio| {
                     output.write(audio)
                 })? {
                     continue;
@@ -781,7 +788,7 @@ impl Active {
 
     fn tick(
         &mut self,
-        controls: &Controls,
+        params: Params,
         meters: &Meters,
         telemetry: &mut Producer<Levels>,
         mut send: impl FnMut(&Frame) -> Result<()>,
@@ -817,9 +824,7 @@ impl Active {
             if self.fill == HOP {
                 self.hop_count = (self.hop_count + 1) % 5;
                 let measure = self.hop_count == 0 && meters.enabled.load(Relaxed);
-                let (audio, levels) =
-                    self.pipeline
-                        .process_frame(&self.frame, controls.load(), measure)?;
+                let (audio, levels) = self.pipeline.process_frame(&self.frame, params, measure)?;
                 self.fill = 0;
                 send(&audio)?;
                 if measure {

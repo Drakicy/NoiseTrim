@@ -1,6 +1,6 @@
 use std::{f32::consts::TAU, io::Cursor};
 
-use noisetrim::dsp::{DELAY_SAMPLES, HOP, Params, Pipeline, RATE, silero::CHUNK};
+use noisetrim::dsp::{HOP, Params, Pipeline, RATE, silero::CHUNK};
 
 const VAD_WINDOW: usize = CHUNK * (RATE / 16_000);
 const VOICE: &[u8] = include_bytes!("fixtures/voicebank-p232-010.wav");
@@ -30,9 +30,10 @@ fn bypass() -> Params {
 
 fn run(input: &[f32], params: Params) -> (Vec<f32>, Vec<f32>) {
     let mut pipeline = Pipeline::new(params).unwrap();
+    let delay = pipeline.delay_samples();
     let mut output = Vec::new();
     let mut probabilities = Vec::new();
-    for offset in (0..input.len() + DELAY_SAMPLES).step_by(HOP) {
+    for offset in (0..input.len() + delay).step_by(HOP) {
         let frame = std::array::from_fn(|i| input.get(offset + i).copied().unwrap_or_default());
         let (processed, levels) = pipeline.process(&frame, params).unwrap();
         output.extend(processed);
@@ -43,10 +44,7 @@ fn run(input: &[f32], params: Params) -> (Vec<f32>, Vec<f32>) {
             probabilities.push(probability);
         }
     }
-    (
-        output[DELAY_SAMPLES..DELAY_SAMPLES + input.len()].to_vec(),
-        probabilities,
-    )
+    (output[delay..delay + input.len()].to_vec(), probabilities)
 }
 
 fn energy(samples: &[f32]) -> f64 {

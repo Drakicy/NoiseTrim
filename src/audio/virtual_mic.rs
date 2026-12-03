@@ -464,11 +464,33 @@ mod tests {
             "Virtual mic persisted after stop"
         );
 
-        let mut session = Session::start_listening(input, params, || {})?;
-        wait_state(&mut session, State::Running).context("Start local playback")?;
+        let without_gate = Params {
+            gate: false,
+            ..params
+        };
+        let mut session = Session::start_listening(input, without_gate, || {})?;
         wait_for(|| {
-            Ok(capture_count()? == 1 && playback_count()? == 1 && session.output_db() > -48.0)
-        })?;
+            session.update(without_gate);
+            ensure!(session.state != State::Failed, "{:?}", session.error);
+            Ok(session.state == State::Running
+                && capture_count()? == 1
+                && playback_count()? == 1
+                && session.output_db() > -48.0)
+        })
+        .context("Start local playback without voice isolation")?;
+        while let Ok(levels) = session.levels.pop() {
+            ensure!(
+                levels.probability.is_none(),
+                "Ran voice isolation while disabled"
+            );
+        }
+        wait_for(|| {
+            session.update(params);
+            ensure!(session.state != State::Failed, "{:?}", session.error);
+            Ok(std::iter::from_fn(|| session.levels.pop().ok())
+                .any(|levels| levels.probability.is_some()))
+        })
+        .context("Enable voice isolation while local playback is running")?;
         let sources: Vec<SourceInfo> = server.list(Command::GetSourceInfoList)?;
         ensure!(
             sources

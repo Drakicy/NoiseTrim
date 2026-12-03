@@ -152,39 +152,50 @@ fn quiet_speech_onset_survives_a_long_pause() {
     let phrase_rms = (powers(phrase) / phrase.len() as f64).sqrt() as f32;
     let scale = 0.001 / phrase_rms; // −60 dBFS
     let params = Params::default();
-    let mut gated = Pipeline::new(params).unwrap();
-    let mut reference = gated.clone();
+    let template = Pipeline::new(params).unwrap();
     let bypass = Params {
         gate: false,
         ..params
     };
-    let restart = 3 * RATE;
-    let onset_hop = (restart + DELAY_SAMPLES) / HOP;
-    let mut gated_power = 0.0;
-    let mut reference_power = 0.0;
-
-    for hop in 0..onset_hop + 7 {
-        let frame = std::array::from_fn(|i| {
-            let at = hop * HOP + i;
-            phrase
-                .get(at)
-                .or_else(|| at.checked_sub(restart).and_then(|i| phrase.get(i)))
-                .copied()
-                .unwrap_or_default()
-                * scale
-        });
-        let (output, _) = gated.process(&frame, params).unwrap();
-        let (clean, _) = reference.process(&frame, bypass).unwrap();
+    let mut worst_loss_db = 0.0_f64;
+    // Move the second phrase relative to Silero's 32 ms inference windows.
+    for phase_ms in 0..32 {
+        let restart = 3 * RATE + phase_ms * RATE / 1_000;
         // Measure the quiet opening consonant before the louder vowel.
-        if hop > onset_hop {
-            gated_power += powers(&output);
-            reference_power += powers(&clean);
+        let start = restart + template.delay_samples() + HOP;
+        let end = start + 6 * HOP;
+        let mut gated = template.clone();
+        let mut reference = template.clone();
+        let mut gated_power = 0.0;
+        let mut reference_power = 0.0;
+        for offset in (0..end).step_by(HOP) {
+            let frame = std::array::from_fn(|i| {
+                let at = offset + i;
+                phrase
+                    .get(at)
+                    .or_else(|| at.checked_sub(restart).and_then(|i| phrase.get(i)))
+                    .copied()
+                    .unwrap_or_default()
+                    * scale
+            });
+            let (output, _) = gated.process(&frame, params).unwrap();
+            let (clean, _) = reference.process(&frame, bypass).unwrap();
+            let low = start.saturating_sub(offset);
+            let high = (end - offset).min(HOP);
+            if low < high {
+                gated_power += powers(&output[low..high]);
+                reference_power += powers(&clean[low..high]);
+            }
         }
+        assert!(reference_power > 0.0);
+        let loss_db = 10.0 * (gated_power / reference_power).log10();
+        assert!(
+            loss_db > -1.0,
+            "Opening consonant lost {loss_db:.2} dB at {phase_ms} ms offset"
+        );
+        worst_loss_db = worst_loss_db.min(loss_db);
     }
-
-    assert!(reference_power > 0.0);
-    let loss_db = 10.0 * (gated_power / reference_power).log10();
-    assert!(loss_db > -1.0, "Opening consonant lost {loss_db:.1} dB");
+    eprintln!("Worst opening-consonant change across 32 offsets: {worst_loss_db:+.2} dB");
 }
 
 #[test]
@@ -263,23 +274,29 @@ fn chain_bypass_is_aligned_and_live_switches_skip_inference() {
         gate: false,
         ..Params::default()
     };
-    let mut chain = Pipeline::new(bypass).unwrap();
-    let mut input = Vec::new();
-    let mut output = Vec::new();
-    for hop in 0..30 {
-        let raw = tone(hop, 440.0, 0.15);
-        let (processed, levels) = chain.process(&raw, bypass).unwrap();
-        assert!(levels.probability.is_none());
-        input.extend(raw);
-        output.extend(processed);
-    }
-    assert!(output[..DELAY_SAMPLES].iter().all(|&x| x == 0.0));
-    assert_eq!(
-        input[..input.len() - DELAY_SAMPLES],
-        output[DELAY_SAMPLES..]
-    );
-
     let enabled = Params::default();
+    let mut chain = Pipeline::new(Params {
+        gate: true,
+        ..bypass
+    })
+    .unwrap();
+    let mut without_gate = Pipeline::new(bypass).unwrap();
+    for (pipeline, expected_ms) in [(&mut chain, 90), (&mut without_gate, 30)] {
+        let delay = RATE * expected_ms / 1_000;
+        assert_eq!(pipeline.delay_samples(), delay);
+        let mut input = Vec::new();
+        let mut output = Vec::new();
+        for hop in 0..30 {
+            let raw = tone(hop, 440.0, 0.15);
+            let (processed, levels) = pipeline.process(&raw, bypass).unwrap();
+            assert!(levels.probability.is_none());
+            input.extend(raw);
+            output.extend(processed);
+        }
+        assert!(output[..delay].iter().all(|&x| x == 0.0));
+        assert_eq!(input[..input.len() - delay], output[delay..]);
+    }
+
     for hop in 0..60 {
         let (clean, levels) = chain.process(&tone(hop, 440.0, 0.1), enabled).unwrap();
         assert!(clean.iter().all(|x| x.is_finite()));
@@ -303,7 +320,7 @@ fn chain_bypass_is_aligned_and_live_switches_skip_inference() {
     };
     let pulse = [0.125; HOP];
     chain.process(&pulse, zero_attenuation).unwrap();
-    for _ in 1..DELAY_SAMPLES / HOP {
+    for _ in 1..chain.delay_samples() / HOP {
         chain.process(&[0.0; HOP], zero_attenuation).unwrap();
     }
     assert_eq!(
@@ -370,7 +387,7 @@ fn input_gain_changes_stage_levels_before_the_delayed_output() {
     };
     let mut chain = Pipeline::new(dry).unwrap();
     let input = [0.125; HOP];
-    let delay_blocks = DELAY_SAMPLES / HOP;
+    let delay_blocks = chain.delay_samples() / HOP;
     for _ in 0..delay_blocks {
         chain.process(&input, dry).unwrap();
     }
@@ -404,8 +421,9 @@ fn output_gain_ramps_after_the_stage_meters_and_limits_full_scale() {
         ..Params::default()
     };
     let mut chain = Pipeline::new(dry).unwrap();
+    let delay_blocks = chain.delay_samples() / HOP;
     let input = [0.2; HOP];
-    for _ in 0..DELAY_SAMPLES / HOP {
+    for _ in 0..delay_blocks {
         chain.process(&input, dry).unwrap();
     }
     let (unity, levels) = chain.process(&input, dry).unwrap();
@@ -435,7 +453,7 @@ fn output_gain_ramps_after_the_stage_meters_and_limits_full_scale() {
         output_gain_db: 20,
         ..dry
     };
-    for _ in 0..DELAY_SAMPLES / HOP {
+    for _ in 0..delay_blocks {
         chain.process(&[0.1; HOP], maximum).unwrap();
     }
     let (clipped, _) = chain.process(&[0.1; HOP], maximum).unwrap();
@@ -445,7 +463,7 @@ fn output_gain_ramps_after_the_stage_meters_and_limits_full_scale() {
         output_gain_db: i32::MAX,
         ..dry
     };
-    for _ in 0..DELAY_SAMPLES / HOP {
+    for _ in 0..delay_blocks {
         chain.process(&[0.0; HOP], extreme).unwrap();
     }
     assert_eq!(chain.process(&[0.0; HOP], extreme).unwrap().0, [0.0; HOP]);

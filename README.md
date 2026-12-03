@@ -51,7 +51,7 @@ flowchart LR
 5. **Voice isolation gate** opens the cleaned audio when speech probability reaches the threshold, which defaults to 60% and ranges from 20% to 85%. While open, it stays active down to 15 percentage points below the opening threshold. Gain rises over 15 ms. **Speech hold** keeps the gate open through short gaps for 200 ms by default and can be set from 80 to 500 ms. A 100 ms fade follows the hold.
 6. **Output gain** adjusts the gated signal from −24 to +24 dB in 1 dB steps, with 0 dB by default. Output samples are limited to full scale and resampled to the playback device's rate as needed.
 
-The chain buffers audio for 100 ms, including 30 ms for denoising and 70 ms before the gate. That delay gives speech detection time to open the gate at the start of a phrase and stays constant when stages are bypassed. Audio devices and playback buffering can add latency.
+The chain adds 90 ms of processing delay when capture starts with **Voice isolation** on. This includes 30 ms for denoising and 60 ms for the gate to preserve the start of each phrase. Starting with **Voice isolation** off reduces the processing delay to 30 ms. Turning it off during capture keeps the delay steady until the next stream starts. Turning it on from a 30 ms stream briefly restarts capture and playback to prepare the gate buffer. Audio devices and playback buffering can add latency.
 
 ## App settings
 

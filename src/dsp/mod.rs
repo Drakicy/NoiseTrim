@@ -14,7 +14,7 @@ use self::{
 pub const RATE: usize = 48_000;
 pub const HOP: usize = 480;
 const VAD_FRAME_DELAY_HOPS: usize = 4;
-const ONSET_LOOKAHEAD_HOPS: usize = 3;
+const ONSET_LOOKAHEAD_HOPS: usize = 2;
 pub const GATE_DELAY_HOPS: usize = VAD_FRAME_DELAY_HOPS + ONSET_LOOKAHEAD_HOPS;
 pub const DELAY_SAMPLES: usize = (DELAY_HOPS + GATE_DELAY_HOPS) * HOP;
 pub const FLOOR_DB: f32 = -72.0;
@@ -179,7 +179,7 @@ pub struct Pipeline {
     denoiser: Denoiser,
     denoiser_mix: f32,
     denoiser_warmup: usize,
-    vad_delay: Delay<GATE_DELAY_HOPS>,
+    vad_delay: Option<Delay<GATE_DELAY_HOPS>>,
     detector: Detector,
     decimator: Decimator,
     vad_buffer: [f32; CHUNK],
@@ -202,7 +202,7 @@ impl Pipeline {
             denoiser: Denoiser::new()?,
             denoiser_mix: 0.0,
             denoiser_warmup: DELAY_HOPS,
-            vad_delay: Delay::new(),
+            vad_delay: params.gate.then(Delay::new),
             detector: Detector::new()?,
             decimator: Decimator::default(),
             vad_buffer: [0.0; CHUNK],
@@ -212,6 +212,26 @@ impl Pipeline {
             gate_was_enabled: params.gate,
             output_gain: Gain::new(params.output_gain_db),
         })
+    }
+
+    /// Select the delay for a fresh capture using the current settings.
+    pub(crate) fn for_capture(&self, gate_enabled: bool) -> Self {
+        let mut pipeline = self.clone();
+        pipeline.vad_delay = gate_enabled.then(Delay::new);
+        pipeline.gate_was_enabled = gate_enabled;
+        pipeline
+    }
+
+    pub(crate) fn needs_gate_buffer(&self, gate_enabled: bool) -> bool {
+        gate_enabled && self.vad_delay.is_none()
+    }
+
+    pub fn delay_samples(&self) -> usize {
+        if self.vad_delay.is_some() {
+            DELAY_SAMPLES
+        } else {
+            DELAY_HOPS * HOP
+        }
     }
 
     pub fn process(&mut self, raw: &Frame, params: Params) -> Result<(Frame, Levels)> {
@@ -260,23 +280,28 @@ impl Pipeline {
             self.denoiser_warmup = DENOISER_RESTART_HOPS;
         }
 
-        if params.gate != self.gate_was_enabled {
-            self.detector.reset()?;
-            self.decimator.reset();
-            self.vad_fill = 0;
-            self.last_probability = None;
-            self.gate.reset_decision();
-            self.gate_was_enabled = params.gate;
-        }
-        let delayed = self.vad_delay.push(denoised);
-        let mut output = delayed;
-        // Detect speech before denoising so the gate can open on the first syllable.
-        for (incoming, sample) in filtered.into_iter().zip(&mut output) {
-            if params.gate {
-                self.push_vad(incoming, params)?;
+        let (delayed, mut output) = if let Some(delay) = &mut self.vad_delay {
+            let delayed = delay.push(denoised);
+            let mut output = delayed;
+            if params.gate != self.gate_was_enabled {
+                self.detector.reset()?;
+                self.decimator.reset();
+                self.vad_fill = 0;
+                self.last_probability = None;
+                self.gate.reset_decision();
+                self.gate_was_enabled = params.gate;
             }
-            *sample = (*sample * self.gate.next_gain(params.gate)).clamp(-1.0, 1.0);
-        }
+            // Detect speech before denoising so the gate can open on the first syllable.
+            for (incoming, sample) in filtered.into_iter().zip(&mut output) {
+                if params.gate {
+                    self.push_vad(incoming, params)?;
+                }
+                *sample = (*sample * self.gate.next_gain(params.gate)).clamp(-1.0, 1.0);
+            }
+            (delayed, output)
+        } else {
+            (denoised, denoised.map(|sample| sample.clamp(-1.0, 1.0)))
+        };
 
         let levels = if measure {
             Levels {
