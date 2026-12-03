@@ -55,7 +55,7 @@ The chain adds 90 ms of processing delay when capture starts with **Voice isolat
 
 ## App settings
 
-- **Start with the system** opens NoiseTrim when you sign in.
+- **Start with the system** starts NoiseTrim in the system tray when you sign in. If the tray is unavailable, NoiseTrim opens its window.
 - **Check for updates automatically** checks at launch and once a day while the app runs. **Check now** checks on demand. When an update is available, **Update now** downloads and verifies it, replaces the executable, and reopens NoiseTrim.
 - On desktops with a supported system tray, closing the window keeps NoiseTrim running in the tray. Use **Open** to restore the window or **Close** to quit.
 - NoiseTrim runs one instance per user, even when the window is in the tray.

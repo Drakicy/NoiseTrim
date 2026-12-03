@@ -28,18 +28,26 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn new(cc: &eframe::CreationContext<'_>, icon: &egui::IconData) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        icon: &egui::IconData,
+        start_in_tray: bool,
+    ) -> Self {
         let (sender, actions) = mpsc::channel();
         let events = Events {
             sender,
             ctx: cc.egui_ctx.clone(),
         };
-        Self {
+        let mut tray = Self {
             native: platform::Handle::new(cc, icon, events),
             actions,
             hidden: false,
             quitting: false,
+        };
+        if start_in_tray && tray.available() {
+            tray.hide(&cc.egui_ctx);
         }
+        tray
     }
 
     pub fn hidden(&self) -> bool {
@@ -51,6 +59,17 @@ impl Tray {
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
+    }
+
+    fn available(&self) -> bool {
+        self.native
+            .as_ref()
+            .is_some_and(platform::Handle::available)
+    }
+
+    fn hide(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.hidden = true;
     }
 
     pub fn update(&mut self, ctx: &egui::Context) {
@@ -68,10 +87,7 @@ impl Tray {
             }
         }
 
-        let available = self
-            .native
-            .as_ref()
-            .is_some_and(platform::Handle::available);
+        let available = self.available();
         if open || (self.hidden && !available) {
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -79,8 +95,7 @@ impl Tray {
             self.hidden = false;
         } else if available && !self.hidden && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            self.hidden = true;
+            self.hide(ctx);
         }
     }
 }

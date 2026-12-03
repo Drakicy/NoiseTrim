@@ -1,5 +1,6 @@
 pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "windows"));
-pub use platform::set_enabled;
+pub const TRAY_ARG: &str = "--tray";
+pub use platform::{migrate, set_enabled};
 
 pub fn enabled() -> anyhow::Result<bool> {
     Ok(platform::setting()?.unwrap_or(false))
@@ -16,6 +17,8 @@ mod platform {
     use anyhow::{Context, Result, ensure};
     use tempfile::NamedTempFile;
 
+    use super::TRAY_ARG;
+
     const MARKER: &str = "X-NoiseTrim-Autostart=true";
 
     pub fn setting() -> Result<Option<bool>> {
@@ -28,6 +31,10 @@ mod platform {
         write_entry(&entry, running.as_deref())
     }
 
+    pub fn migrate() -> Result<()> {
+        migrate_entry(&entry_path()?, &env::current_exe()?)
+    }
+
     fn entry_path() -> Result<PathBuf> {
         let config = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -37,38 +44,66 @@ mod platform {
         Ok(config.join("autostart/noisetrim.desktop"))
     }
 
-    fn entry_state(entry: &Path) -> Result<Option<bool>> {
+    fn read_entry(entry: &Path) -> Result<Option<String>> {
         match fs::read_to_string(entry) {
             Ok(contents) => {
                 ensure!(
                     contents.lines().any(|line| line == MARKER),
                     "The startup entry is managed outside NoiseTrim"
                 );
-                let disabled = contents
-                    .lines()
-                    .any(|line| matches!(line, "Hidden=true" | "X-GNOME-Autostart-enabled=false"));
-                Ok(Some(!disabled))
+                Ok(Some(contents))
             }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).context("Read the desktop startup entry"),
         }
     }
 
+    fn entry_state(entry: &Path) -> Result<Option<bool>> {
+        Ok(read_entry(entry)?.map(|contents| {
+            !contents
+                .lines()
+                .any(|line| matches!(line, "Hidden=true" | "X-GNOME-Autostart-enabled=false"))
+        }))
+    }
+
+    fn migrate_entry(entry: &Path, executable: &Path) -> Result<()> {
+        let Some(mut contents) = read_entry(entry)? else {
+            return Ok(());
+        };
+        let legacy = format!("Exec={}", desktop_command(executable)?);
+        let mut offset = 0;
+        for line in contents.split_inclusive('\n') {
+            if line.trim_end_matches(['\r', '\n']) == legacy {
+                contents.insert_str(offset + legacy.len(), &format!(" {TRAY_ARG}"));
+                return save_entry(entry, &contents);
+            }
+            offset += line.len();
+        }
+        Ok(())
+    }
+
+    fn save_entry(entry: &Path, contents: &str) -> Result<()> {
+        let dir = entry
+            .parent()
+            .context("Find the desktop startup directory")?;
+        fs::create_dir_all(dir).context("Create the desktop startup directory")?;
+        let mut file = NamedTempFile::new_in(dir)?;
+        file.write_all(contents.as_bytes())?;
+        file.persist(entry)
+            .context("Save the desktop startup entry")?;
+        Ok(())
+    }
+
     fn write_entry(entry: &Path, executable: Option<&Path>) -> Result<()> {
         let present = entry_state(entry)?.is_some();
         if let Some(executable) = executable {
             let command = desktop_command(executable)?;
-            let dir = entry
-                .parent()
-                .context("Find the desktop startup directory")?;
-            fs::create_dir_all(dir).context("Create the desktop startup directory")?;
-            let mut file = NamedTempFile::new_in(dir)?;
-            writeln!(
-                file,
-                "[Desktop Entry]\nType=Application\nName=NoiseTrim\nExec={command}\nTerminal=false\n{MARKER}"
+            save_entry(
+                entry,
+                &format!(
+                    "[Desktop Entry]\nType=Application\nName=NoiseTrim\nExec={command} {TRAY_ARG}\nTerminal=false\n{MARKER}\n"
+                ),
             )?;
-            file.persist(entry)
-                .context("Save the desktop startup entry")?;
         } else if present {
             match fs::remove_file(entry) {
                 Ok(()) => {}
@@ -120,7 +155,7 @@ mod platform {
             assert_eq!(entry_state(&entry).unwrap(), None);
             write_entry(&entry, Some(executable)).unwrap();
             let contents = fs::read_to_string(&entry).unwrap();
-            assert!(contents.contains("Exec=\"/opt/Noise Trim/bin/noisetrim\"\n"));
+            assert!(contents.contains("Exec=\"/opt/Noise Trim/bin/noisetrim\" --tray\n"));
             assert_eq!(entry_state(&entry).unwrap(), Some(true));
             fs::write(&entry, format!("{contents}Hidden=true\n")).unwrap();
             assert_eq!(entry_state(&entry).unwrap(), Some(false));
@@ -131,6 +166,27 @@ mod platform {
             assert!(write_entry(&entry, Some(executable)).is_err());
             assert!(write_entry(&entry, None).is_err());
             assert!(fs::read_to_string(&entry).unwrap().contains("Name=Other"));
+        }
+
+        #[test]
+        fn adds_tray_argument_to_existing_entry_and_preserves_desktop_settings() {
+            let temp = tempfile::tempdir().unwrap();
+            let entry = temp.path().join("noisetrim.desktop");
+            let executable = Path::new("/opt/Noise Trim/bin/noisetrim");
+            let legacy = format!(
+                "[Desktop Entry]\n{MARKER}\nHidden=true\nExec=\"/opt/Noise Trim/bin/noisetrim\"\n"
+            );
+            fs::write(&entry, &legacy).unwrap();
+            migrate_entry(&entry, Path::new("/other/noisetrim")).unwrap();
+            assert_eq!(fs::read_to_string(&entry).unwrap(), legacy);
+
+            migrate_entry(&entry, executable).unwrap();
+            migrate_entry(&entry, executable).unwrap();
+            assert_eq!(
+                fs::read_to_string(&entry).unwrap(),
+                legacy.replace("noisetrim\"\n", "noisetrim\" --tray\n")
+            );
+            assert_eq!(entry_state(&entry).unwrap(), Some(false));
         }
 
         #[test]
@@ -146,13 +202,15 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use std::{env, io::ErrorKind};
+    use std::{env, io::ErrorKind, path::Path};
 
     use anyhow::{Context, Result, ensure};
     use winreg::{
         RegKey,
-        enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
+        enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE},
     };
+
+    use super::TRAY_ARG;
 
     const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE: &str = "NoiseTrim";
@@ -171,15 +229,7 @@ mod platform {
     pub fn set_enabled(enabled: bool) -> Result<()> {
         let user = RegKey::predef(HKEY_CURRENT_USER);
         if enabled {
-            let path = env::current_exe()?;
-            let path = path
-                .to_str()
-                .context("The executable path must be valid Unicode")?;
-            let command = format!("\"{path}\"");
-            ensure!(
-                command.encode_utf16().count() <= 260,
-                "Windows startup requires a command of at most 260 characters"
-            );
+            let command = tray_command(&executable_command(&env::current_exe()?)?)?;
             let (run, _) = user.create_subkey(RUN)?;
             run.set_value(VALUE, &command)
                 .context("Save the Windows startup setting")?;
@@ -195,6 +245,42 @@ mod platform {
         }
         Ok(())
     }
+
+    pub fn migrate() -> Result<()> {
+        let run = match RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(RUN, KEY_READ | KEY_SET_VALUE)
+        {
+            Ok(run) => run,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("Open the Windows startup setting"),
+        };
+        let command: String = match run.get_value(VALUE) {
+            Ok(command) => command,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("Read the Windows startup setting"),
+        };
+        if command.eq_ignore_ascii_case(&executable_command(&env::current_exe()?)?) {
+            run.set_value(VALUE, &tray_command(&command)?)
+                .context("Update the Windows startup setting")?;
+        }
+        Ok(())
+    }
+
+    fn executable_command(executable: &Path) -> Result<String> {
+        let path = executable
+            .to_str()
+            .context("The executable path must be valid Unicode")?;
+        Ok(format!("\"{path}\""))
+    }
+
+    fn tray_command(executable: &str) -> Result<String> {
+        let command = format!("{executable} {TRAY_ARG}");
+        ensure!(
+            command.encode_utf16().count() <= 260,
+            "Windows startup requires a command of at most 260 characters"
+        );
+        Ok(command)
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -203,6 +289,10 @@ mod platform {
 
     pub fn setting() -> Result<Option<bool>> {
         Ok(None)
+    }
+
+    pub fn migrate() -> Result<()> {
+        Ok(())
     }
 
     pub fn set_enabled(_: bool) -> Result<()> {

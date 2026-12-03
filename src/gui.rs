@@ -105,7 +105,11 @@ pub struct NoiseTrim {
 }
 
 impl NoiseTrim {
-    pub fn new(cc: &eframe::CreationContext<'_>, icon: &egui::IconData) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        icon: &egui::IconData,
+        start_in_tray: bool,
+    ) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.override_text_color = Some(TEXT);
         visuals.panel_fill = BG;
@@ -151,7 +155,7 @@ impl NoiseTrim {
         if preferences.route == Some(Route::VirtualMic) {
             preferences.route = Route::default_route();
         }
-        let tray = Tray::new(cc, icon);
+        let tray = Tray::new(cc, icon, start_in_tray);
         let icon = cc.egui_ctx.load_texture(
             "NoiseTrim icon",
             egui::ColorImage::from_rgba_unmultiplied(
@@ -775,7 +779,7 @@ impl NoiseTrim {
                     let enabled = self.startup_enabled.unwrap_or(false);
                     if ui.add_enabled_ui(startup::SUPPORTED && self.startup_enabled.is_some(), |ui| {
                         on_off(ui, label, enabled)
-                    }).inner.on_hover_text("Open NoiseTrim when you sign in.").clicked() {
+                    }).inner.on_hover_text("Start NoiseTrim in the system tray when you sign in.").clicked() {
                         match startup::set_enabled(!enabled) {
                             Ok(()) => self.refresh_startup_setting(),
                             Err(error) => self.startup_error = Some(format!("{error:#}")),

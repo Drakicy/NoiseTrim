@@ -40,6 +40,12 @@ fn main() -> eframe::Result<()> {
     let Some(_instance) = lock else {
         return Ok(());
     };
+    if let Err(error) = startup::migrate() {
+        eprintln!("Update the login startup command: {error:#}");
+    }
+    let start_in_tray = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == startup::TRAY_ARG);
 
     // Use the previous settings file on upgrades until a NoiseTrim file exists.
     let previous_settings = eframe::storage_dir("mic-cleaner")
@@ -57,6 +63,7 @@ fn main() -> eframe::Result<()> {
             viewport: egui::ViewportBuilder::default()
                 .with_app_id(APP_ID)
                 .with_icon(Arc::clone(&icon))
+                .with_active(!start_in_tray)
                 .with_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT])
                 .with_resizable(false)
                 .with_maximize_button(false),
@@ -70,7 +77,7 @@ fn main() -> eframe::Result<()> {
             persist_window: false,
             ..Default::default()
         },
-        Box::new(move |cc| Ok(Box::new(NoiseTrim::new(cc, &icon)))),
+        Box::new(move |cc| Ok(Box::new(NoiseTrim::new(cc, &icon, start_in_tray)))),
     )
 }
 
