@@ -1,6 +1,6 @@
 # Releases
 
-Publish the Linux archive and Windows executable together under a shared tag such as `v1.0.0`. Keep the tag version in sync with `Cargo.toml` and build both packages from the same commit on `main`.
+Publish the Linux archive and Windows executable together under a shared tag such as `v1.0.1`. Keep the tag version in sync with `Cargo.toml` and build both packages from the same commit on `main`.
 
 ## Linux x86-64
 
@@ -9,10 +9,10 @@ The package targets glibc 2.39 or newer, such as Ubuntu 24.04 or Debian 13. It n
 Download the archive and checksum from the corresponding GitHub release. Run these commands in the directory containing both downloads.
 
 ```bash
-sha256sum -c noisetrim-1.0.0-linux-x86_64.tar.gz.sha256
-tar -xzf noisetrim-1.0.0-linux-x86_64.tar.gz
+sha256sum -c noisetrim-1.0.1-linux-x86_64.tar.gz.sha256
+tar -xzf noisetrim-1.0.1-linux-x86_64.tar.gz
 mkdir -p "$HOME/.local"
-cp -a noisetrim-1.0.0-linux-x86_64/. "$HOME/.local/"
+cp -a noisetrim-1.0.1-linux-x86_64/. "$HOME/.local/"
 "$HOME/.local/bin/noisetrim"
 ```
 
@@ -50,4 +50,4 @@ windows/build-portable.ps1
 
 The build workflows use GitHub-hosted runners and GitHub’s built-in workflow token. GitHub Actions sets `GITHUB_REPOSITORY` to the repository that builds the app. NoiseTrim uses that repository for update checks and downloads. For local builds it defaults to `Drakicy/NoiseTrim`. Set `GITHUB_REPOSITORY` to `OWNER/REPOSITORY` before building locally for a different repository.
 
-**Update now** uses the release's executable or Linux archive and the matching `.sha256` asset. Publish both assets together for each platform. For Linux, keep the archive layout produced by `scripts/package-linux.sh` so the app can extract `bin/noisetrim`. If releases move to a new GitHub repository, install 1.0.0 from that repository manually once to switch future update checks to it.
+**Update now** uses the release's executable or Linux archive and the matching `.sha256` asset. Publish both assets together for each platform. For Linux, keep the archive layout produced by `scripts/package-linux.sh` so the app can extract `bin/noisetrim`. If releases move to a new GitHub repository, install a build from that repository manually once to switch future update checks to it.

@@ -1,4 +1,4 @@
-//! Silero v6.2.1, with the original weights specialized to a 16 kHz streaming shape and a pure Rust runtime.
+//! Silero VAD v6.3 with the upstream 16 kHz ONNX model and a pure Rust runtime.
 
 use std::{f64::consts::PI, io::Cursor, sync::Arc};
 
@@ -15,7 +15,7 @@ const ATTACK_STEP: f32 = 1.0 / (RATE * 15 / 1_000) as f32;
 const RELEASE_STEP: f32 = 1.0 / (RATE * 100 / 1_000) as f32;
 const TARGET_RMS: f32 = 0.025_119; // −32 dBFS
 const POWER_DECAY_PER_CHUNK: f32 = 0.956_75; // 6 dB/s at one 32 ms chunk per decision
-const MODEL: &[u8] = include_bytes!("silero_vad_16k_fixed.onnx");
+const MODEL: &[u8] = include_bytes!("silero_vad_16k_op15.onnx");
 
 #[derive(Clone)]
 pub struct Detector {
