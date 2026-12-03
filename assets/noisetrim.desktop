@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=NoiseTrim
+Exec=noisetrim
+Icon=noisetrim
+Terminal=false
+Categories=AudioVideo;Audio;

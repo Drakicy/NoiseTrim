@@ -1,0 +1,350 @@
+pub mod butterworth;
+pub mod deepfilternet;
+pub mod silero;
+
+use anyhow::Result;
+use serde::{Deserialize, Deserializer, Serialize};
+
+use self::{
+    butterworth::HighPass,
+    deepfilternet::{DELAY_HOPS, Denoiser},
+    silero::{CHUNK, Decimator, Detector, Gate},
+};
+
+pub const RATE: usize = 48_000;
+pub const HOP: usize = 480;
+const VAD_FRAME_DELAY_HOPS: usize = 4;
+const ONSET_LOOKAHEAD_HOPS: usize = 3;
+pub const GATE_DELAY_HOPS: usize = VAD_FRAME_DELAY_HOPS + ONSET_LOOKAHEAD_HOPS;
+pub const DELAY_SAMPLES: usize = (DELAY_HOPS + GATE_DELAY_HOPS) * HOP;
+pub const FLOOR_DB: f32 = -72.0;
+pub const FULL_ATTENUATION_DB: i32 = 100;
+pub const MIN_GAIN_DB: i32 = -24;
+pub const MAX_GAIN_DB: i32 = 24;
+const DENOISER_RESTART_HOPS: usize = 12;
+pub type Frame = [f32; HOP];
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Params {
+    pub input_gain_db: i32,
+    pub high_pass: bool,
+    pub cutoff: f32,
+    pub denoise: bool,
+    #[serde(deserialize_with = "deserialize_decibels::<_, FULL_ATTENUATION_DB>")]
+    pub attenuation: i32,
+    pub gate: bool,
+    pub threshold: f32,
+    pub hold_ms: u32,
+    #[serde(deserialize_with = "deserialize_decibels::<_, 0>")]
+    pub output_gain_db: i32,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            input_gain_db: 0,
+            high_pass: true,
+            cutoff: 80.0,
+            denoise: true,
+            attenuation: FULL_ATTENUATION_DB,
+            gate: true,
+            threshold: 0.60,
+            hold_ms: 200,
+            output_gain_db: 0,
+        }
+    }
+}
+
+impl Params {
+    pub fn sanitized(mut self) -> Self {
+        let defaults = Self::default();
+        self.input_gain_db = self.input_gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        self.cutoff = finite_or(self.cutoff, defaults.cutoff).clamp(40.0, 200.0);
+        self.attenuation = self.attenuation.clamp(0, FULL_ATTENUATION_DB);
+        self.threshold = finite_or(self.threshold, defaults.threshold).clamp(0.20, 0.85);
+        self.hold_ms = self.hold_ms.clamp(80, 500);
+        self.output_gain_db = self.output_gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        self
+    }
+}
+
+fn deserialize_decibels<'de, D: Deserializer<'de>, const DEFAULT: i32>(
+    deserializer: D,
+) -> Result<i32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SavedDecibels {
+        Integer(i32),
+        Legacy(f64),
+    }
+
+    Ok(match SavedDecibels::deserialize(deserializer)? {
+        SavedDecibels::Integer(db) => db,
+        SavedDecibels::Legacy(db) if db.is_finite() => db.round() as i32,
+        SavedDecibels::Legacy(_) => DEFAULT,
+    })
+}
+
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+#[derive(Clone, Copy)]
+pub struct Levels {
+    /// Input/output RMS for each stage, in dBFS.
+    pub stages: [[f32; 2]; 3],
+    pub probability: Option<f32>,
+}
+
+impl Default for Levels {
+    fn default() -> Self {
+        Self {
+            stages: [[FLOOR_DB; 2]; 3],
+            probability: None,
+        }
+    }
+}
+
+pub fn rms(samples: &[f32]) -> f32 {
+    db_from_power(samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32)
+}
+
+pub fn db_from_power(power: f32) -> f32 {
+    (10.0 * power.max(1e-10).log10()).clamp(FLOOR_DB, 0.0)
+}
+
+#[derive(Clone)]
+struct Delay<const N: usize> {
+    frames: [Frame; N],
+    next: usize,
+}
+
+impl<const N: usize> Delay<N> {
+    fn new() -> Self {
+        Self {
+            frames: [[0.0; HOP]; N],
+            next: 0,
+        }
+    }
+
+    fn push(&mut self, input: Frame) -> Frame {
+        let delayed = std::mem::replace(&mut self.frames[self.next], input);
+        self.next = (self.next + 1) % N;
+        delayed
+    }
+}
+
+#[derive(Clone)]
+struct Gain {
+    db: i32,
+    linear: f32,
+}
+
+impl Gain {
+    fn new(db: i32) -> Self {
+        Self {
+            db,
+            linear: db_to_gain(db),
+        }
+    }
+
+    fn apply(&mut self, frame: &mut Frame, db: i32) {
+        if self.db != db {
+            // Ramp gain changes over one 10 ms block.
+            let target = db_to_gain(db);
+            let start = f64::from(self.linear);
+            let end = f64::from(target);
+            for (index, sample) in frame.iter_mut().enumerate() {
+                let progress = (index + 1) as f64 / HOP as f64;
+                let gain = (start * (1.0 - progress) + end * progress) as f32;
+                *sample = (*sample * gain).clamp(-1.0, 1.0);
+            }
+            self.linear = target;
+            self.db = db;
+        } else if self.linear != 1.0 {
+            for sample in frame {
+                *sample = (*sample * self.linear).clamp(-1.0, 1.0);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Pipeline {
+    input_gain: Gain,
+    high_pass: HighPass,
+    high_pass_mix: f32,
+    dry_delay: Delay<DELAY_HOPS>,
+    denoiser: Denoiser,
+    denoiser_mix: f32,
+    denoiser_warmup: usize,
+    vad_delay: Delay<GATE_DELAY_HOPS>,
+    detector: Detector,
+    decimator: Decimator,
+    vad_buffer: [f32; CHUNK],
+    vad_fill: usize,
+    last_probability: Option<f32>,
+    gate: Gate,
+    gate_was_enabled: bool,
+    output_gain: Gain,
+}
+
+impl Pipeline {
+    /// Build on the worker that will run inference.
+    pub fn new(params: Params) -> Result<Self> {
+        let params = params.sanitized();
+        Ok(Self {
+            input_gain: Gain::new(params.input_gain_db),
+            high_pass: HighPass::new(params.cutoff),
+            high_pass_mix: f32::from(params.high_pass),
+            dry_delay: Delay::new(),
+            denoiser: Denoiser::new()?,
+            denoiser_mix: 0.0,
+            denoiser_warmup: DELAY_HOPS,
+            vad_delay: Delay::new(),
+            detector: Detector::new()?,
+            decimator: Decimator::default(),
+            vad_buffer: [0.0; CHUNK],
+            vad_fill: 0,
+            last_probability: None,
+            gate: Gate::default(),
+            gate_was_enabled: params.gate,
+            output_gain: Gain::new(params.output_gain_db),
+        })
+    }
+
+    pub fn process(&mut self, raw: &Frame, params: Params) -> Result<(Frame, Levels)> {
+        self.process_frame(raw, params, true)
+    }
+
+    pub(crate) fn process_frame(
+        &mut self,
+        raw: &Frame,
+        params: Params,
+        measure: bool,
+    ) -> Result<(Frame, Levels)> {
+        let params = params.sanitized();
+        let mut input = *raw;
+        self.input_gain.apply(&mut input, params.input_gain_db);
+        let mut filtered = input;
+        self.high_pass.set_cutoff(params.cutoff);
+        self.high_pass.process(&mut filtered);
+        blend(
+            &input,
+            &mut filtered,
+            &mut self.high_pass_mix,
+            f32::from(params.high_pass),
+        );
+
+        let dry = self.dry_delay.push(filtered);
+        let mut denoised = dry;
+        let denoise = params.denoise && params.attenuation > 0;
+        if denoise || self.denoiser_mix > 0.0 {
+            if self.denoiser_warmup == DENOISER_RESTART_HOPS {
+                self.denoiser.reset_input_level();
+            }
+            // libDF's zero-limit fast path returns undelayed input. Fade out
+            // the last enhancement against our delay-matched bypass instead.
+            let attenuation = if denoise {
+                params.attenuation as f32
+            } else {
+                self.denoiser.attenuation()
+            };
+            self.denoiser
+                .process(&filtered, &mut denoised, attenuation)?;
+            let target = f32::from(denoise && self.denoiser_warmup == 0);
+            blend(&dry, &mut denoised, &mut self.denoiser_mix, target);
+            self.denoiser_warmup = self.denoiser_warmup.saturating_sub(1);
+        } else {
+            self.denoiser_warmup = DENOISER_RESTART_HOPS;
+        }
+
+        if params.gate != self.gate_was_enabled {
+            self.detector.reset()?;
+            self.decimator.reset();
+            self.vad_fill = 0;
+            self.last_probability = None;
+            self.gate.reset_decision();
+            self.gate_was_enabled = params.gate;
+        }
+        let delayed = self.vad_delay.push(denoised);
+        let mut output = delayed;
+        // Detect speech before denoising so the gate can open on the first syllable.
+        for (incoming, sample) in filtered.into_iter().zip(&mut output) {
+            if params.gate {
+                self.push_vad(incoming, params)?;
+            }
+            *sample = (*sample * self.gate.next_gain(params.gate)).clamp(-1.0, 1.0);
+        }
+
+        let levels = if measure {
+            Levels {
+                stages: [
+                    [rms(&input), rms(&filtered)],
+                    [rms(&dry), rms(&denoised)],
+                    [rms(&delayed), rms(&output)],
+                ],
+                probability: self.last_probability,
+            }
+        } else {
+            Levels::default()
+        };
+        self.output_gain.apply(&mut output, params.output_gain_db);
+        Ok((output, levels))
+    }
+
+    fn push_vad(&mut self, sample: f32, params: Params) -> Result<()> {
+        if let Some(decimated) = self.decimator.push(sample) {
+            self.vad_buffer[self.vad_fill] = decimated;
+            self.vad_fill += 1;
+            if self.vad_fill == CHUNK {
+                let probability = self.detector.probability(&self.vad_buffer)?;
+                self.last_probability = Some(probability);
+                self.gate.update(
+                    probability,
+                    params.threshold,
+                    // Offset the earlier detection and extra buffer so the
+                    // configured hold still protects the end of each phrase.
+                    params.hold_ms as usize * RATE / 1_000
+                        + (DELAY_HOPS + ONSET_LOOKAHEAD_HOPS) * HOP,
+                );
+                self.vad_fill = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn db_to_gain(db: i32) -> f32 {
+    // Keep the multiplier finite even at gain values that clip every nonzero sample.
+    10.0_f32.powf(db as f32 / 20.0).min(f32::MAX)
+}
+
+fn tracked_input_gain(samples: &[f32], power: &mut f32, target_rms: f32, decay: f32) -> f32 {
+    const MAX_GAIN: f32 = 31.622_776; // +30 dB
+
+    let (energy, peak) = samples
+        .iter()
+        .fold((0.0_f32, 0.0_f32), |(energy, peak), &sample| {
+            (energy + sample * sample, peak.max(sample.abs()))
+        });
+    *power = (energy / samples.len() as f32).max(*power * decay);
+    (target_rms / power.sqrt().max(target_rms / MAX_GAIN))
+        .max(1.0)
+        .min((0.98 / peak).max(1.0))
+}
+
+/// Fade over one hop, or take the settled path without per-sample gain math.
+fn blend(dry: &Frame, wet: &mut Frame, mix: &mut f32, target: f32) {
+    if *mix != target {
+        let start = *mix;
+        let step = (target - start) / HOP as f32;
+        for (i, (&x, y)) in dry.iter().zip(wet.iter_mut()).enumerate() {
+            *y = x + (start + (i + 1) as f32 * step) * (*y - x);
+        }
+        *mix = target;
+    } else if target == 0.0 {
+        *wet = *dry;
+    }
+}

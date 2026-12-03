@@ -1,0 +1,56 @@
+[package]
+name = "noisetrim"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+cpal = { version = "0.18.2", features = ["pulseaudio"] }
+eframe = { version = "0.36.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "persistence", "x11", "wayland"] }
+rtrb = "0.3"
+rubato = "0.16"
+ndarray = "0.15"
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet.git", rev = "d375b2d8309e0935d165700c91da9de862a99c31", default-features = false, features = ["tract", "default-model"] }
+tract-core = "=0.21.4"
+tract-hir = "=0.21.4"
+tract-onnx = "=0.21.4"
+tract-pulse = "=0.21.4"
+
+serde = { version = "1", features = ["derive"] }
+semver = "1"
+ring = "0.17"
+tempfile = "3"
+ureq = { version = "3.5", features = ["json", "platform-verifier"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3.8", default-features = false, features = ["async-io", "blocking"] }
+flate2 = "1"
+pulseaudio = "0.3"
+raw-window-handle = "0.6"
+tar = "0.4"
+winit = { version = "0.30", default-features = false, features = ["x11"] }
+x11rb = "0.13"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tray-icon = { version = "0.27", default-features = false }
+windows = { version = "0.62.2", features = ["Win32_Media_Audio", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+windows-core = "0.62.2"
+winreg = "0.56"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+hound = "3.5"
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+debug-assertions = false
+
+[profile.release]
+codegen-units = 8
+strip = true
