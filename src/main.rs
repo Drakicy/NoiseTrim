@@ -5,8 +5,14 @@ mod startup;
 mod tray;
 mod updates;
 
-use std::sync::Arc;
+use std::{
+    fs::{self, File, TryLockError},
+    io,
+    path::Path,
+    sync::Arc,
+};
 
+use anyhow::Context;
 use eframe::{egui, icon_data};
 use gui::NoiseTrim;
 
@@ -25,11 +31,21 @@ fn main() -> eframe::Result<()> {
         eprintln!("Prepare the local audio server connection: {error:#}");
     }
 
+    let data_dir = eframe::storage_dir(APP_ID)
+        .context("Find the NoiseTrim data folder")
+        .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+    let lock = claim_instance(&data_dir)
+        .context("Claim the NoiseTrim instance lock")
+        .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+    let Some(_instance) = lock else {
+        return Ok(());
+    };
+
     // Use the previous settings file on upgrades until a NoiseTrim file exists.
     let previous_settings = eframe::storage_dir("mic-cleaner")
         .map(|dir| dir.join("app.ron"))
         .filter(|file| file.is_file());
-    let has_settings = eframe::storage_dir(APP_ID).is_some_and(|dir| dir.join("app.ron").is_file());
+    let has_settings = data_dir.join("app.ron").is_file();
     let icon = Arc::new(
         icon_data::from_png_bytes(include_bytes!("../assets/noisetrim.png"))
             .expect("Decode the bundled NoiseTrim icon"),
@@ -56,4 +72,35 @@ fn main() -> eframe::Result<()> {
         },
         Box::new(move |cc| Ok(Box::new(NoiseTrim::new(cc, &icon)))),
     )
+}
+
+fn claim_instance(data_dir: &Path) -> io::Result<Option<File>> {
+    fs::create_dir_all(data_dir)?;
+    // Keep the lock file in place so every launch opens the same file.
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join("instance.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_instance_can_start_only_after_the_first_releases_the_lock() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let held = claim_instance(directory.path())?.expect("First instance should start");
+        assert!(claim_instance(directory.path())?.is_none());
+        drop(held);
+        assert!(claim_instance(directory.path())?.is_some());
+        Ok(())
+    }
 }
