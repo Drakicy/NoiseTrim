@@ -1,6 +1,8 @@
-# NoiseTrim
+# <img src="assets/noisetrim.png" width="40" height="40" align="absmiddle" alt=""> NoiseTrim
 
 NoiseTrim is a real-time microphone noise reduction app for Windows and Linux. It reduces rumble and background noise and can mute the output during pauses in speech. Audio processing runs locally, with the models included in the executable.
+
+![NoiseTrim window showing microphone routing, gain, and the three processing stages](docs/images/noisetrim.png)
 
 ## Install
 
