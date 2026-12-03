@@ -1,4 +1,32 @@
+#include <winver.h>
+#include "noisetrim-version.h"
+
 1 ICON "assets/noisetrim.ico"
+
+1 VERSIONINFO
+FILEVERSION NOISETRIM_VERSION
+PRODUCTVERSION NOISETRIM_VERSION
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "NoiseTrim\0"
+            VALUE "FileDescription", "NoiseTrim\0"
+            VALUE "FileVersion", NOISETRIM_VERSION_STRING
+            VALUE "InternalName", "noisetrim\0"
+            VALUE "OriginalFilename", "noisetrim.exe\0"
+            VALUE "ProductName", "NoiseTrim\0"
+            VALUE "ProductVersion", NOISETRIM_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
 
 #ifdef BUNDLE_LICENSES
 NOISETRIM_LICENSE RCDATA "LICENSE"
