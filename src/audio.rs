@@ -1,3 +1,4 @@
+mod playback_queue;
 #[cfg(target_os = "linux")]
 mod virtual_mic;
 #[cfg(target_os = "windows")]
@@ -13,14 +14,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use cpal::{
-    Device, DeviceId, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
+    Device, DeviceId, ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
     SupportedStreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
+
+use playback_queue::PlaybackQueue;
 
 use crate::{
     dsp::{FLOOR_DB, Frame, HOP, Levels, Params, Pipeline, RATE, db_from_power},
@@ -224,12 +227,14 @@ fn device(id: &str, input: bool) -> Result<Device> {
 fn find_device(id: &DeviceId) -> Result<Device> {
     let host = cpal::host_from_id(id.host())?;
     host.device_by_id(id)
+        .ok_or_else(|| cpal::Error::from(ErrorKind::DeviceNotAvailable))
         .with_context(|| format!("Audio device is unavailable ({id})"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Starting,
+    Reconnecting,
     WaitingForListener,
     Running,
     Stopping,
@@ -298,8 +303,10 @@ struct Meters {
     underruns: AtomicU32,
     input_dropped: AtomicU32,
     output_dropped: AtomicU32,
-    playback_quantum: AtomicU32,
+    playback_target: AtomicU32,
     capture_quantum: AtomicU32,
+    playback_frames: AtomicU32,
+    capture_frames: AtomicU32,
 }
 
 impl Meters {
@@ -310,8 +317,10 @@ impl Meters {
             underruns: AtomicU32::new(0),
             input_dropped: AtomicU32::new(0),
             output_dropped: AtomicU32::new(0),
-            playback_quantum: AtomicU32::new(0),
+            playback_target: AtomicU32::new(0),
             capture_quantum: AtomicU32::new(0),
+            playback_frames: AtomicU32::new(0),
+            capture_frames: AtomicU32::new(0),
         }
     }
 }
@@ -416,6 +425,7 @@ impl Session {
             notify,
             telemetry,
             wake_ui: Box::new(wake_ui),
+            state: State::Starting,
         };
         let worker = thread::Builder::new()
             .name("noisetrim-audio".into())
@@ -517,12 +527,66 @@ struct Worker {
     notify: mpsc::Sender<Message>,
     telemetry: Producer<Levels>,
     wake_ui: Box<dyn Fn() + Send>,
+    state: State,
+}
+
+const FIRST_RETRY: Duration = Duration::from_millis(250);
+const MAX_RETRY: Duration = Duration::from_secs(4);
+
+struct ListenerSignal {
+    pending: AtomicBool,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    worker: thread::Thread,
+}
+
+impl ListenerSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: AtomicBool::new(false),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            worker: thread::current(),
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn notify(&self) {
+        self.pending.store(true, Relaxed);
+        self.worker.unpark();
+    }
+
+    fn take(&self) -> bool {
+        self.pending.swap(false, Relaxed)
+    }
 }
 
 impl Worker {
     fn report(&self, message: Message) {
         let _ = self.notify.send(message);
         (self.wake_ui)();
+    }
+
+    fn set_state(&mut self, state: State) {
+        if self.state != state {
+            self.state = state;
+            self.report(Message::State(state));
+        }
+    }
+
+    fn wait_to_reconnect(&mut self, error: anyhow::Error, delay: &mut Duration) -> Result<()> {
+        if !can_reconnect(&error) {
+            return Err(error);
+        }
+        self.meters.output.store(FLOOR_DB.to_bits(), Relaxed);
+        self.set_state(State::Reconnecting);
+        let retry_at = Instant::now() + *delay;
+        // A callback from a closing stream may have left an unpark token.
+        while !self.stop.load(Relaxed)
+            && let Some(remaining) = retry_at.checked_duration_since(Instant::now())
+        {
+            thread::park_timeout(remaining);
+        }
+        *delay = (*delay * 2).min(MAX_RETRY);
+        Ok(())
     }
 
     fn run(
@@ -533,55 +597,93 @@ impl Worker {
     ) -> Result<()> {
         // Keep a clean initial state for each period of capture.
         let template = Pipeline::new(self.controls.load())?;
-        if self.stop.load(Relaxed) {
-            return Ok(());
+        let listener_signal = ListenerSignal::new();
+        let mut retry_delay = FIRST_RETRY;
+        while !self.stop.load(Relaxed) {
+            let result = Routing::open(route.as_ref(), listener, &listener_signal).and_then(
+                |mut routing| {
+                    self.run_route(
+                        input,
+                        &mut routing,
+                        &template,
+                        &listener_signal,
+                        &mut retry_delay,
+                    )
+                },
+            );
+            if let Err(error) = result {
+                self.wait_to_reconnect(error, &mut retry_delay)?;
+            }
         }
-        let mut routing = Routing::open(route, listener)?;
+        Ok(())
+    }
+
+    fn run_route(
+        &mut self,
+        input: &str,
+        routing: &mut Routing,
+        template: &Pipeline,
+        listener_signal: &ListenerSignal,
+        retry_delay: &mut Duration,
+    ) -> Result<()> {
         let mut active = None;
-        let mut state = State::Starting;
         let mut check_at = Instant::now();
 
         while !self.stop.load(Relaxed) {
             let now = Instant::now();
-            if now >= check_at {
+            if listener_signal.take() || now >= check_at {
                 let (demand, interval) = routing.demand()?;
                 let next_state = if demand {
                     if active.is_none() {
-                        let output = Output::open(routing.destination()?, self.meters.clone())?;
-                        let capture = Active::new(
-                            device(input, true)?,
-                            template.for_capture(self.controls.load().gate),
-                            self.meters.clone(),
-                        )?;
-                        active = Some((capture, output));
+                        routing.check_endpoint()?;
+                        match self.open_streams(input, routing, template) {
+                            Ok(streams) => active = Some(streams),
+                            Err(error) => {
+                                self.wait_to_reconnect(error, retry_delay)?;
+                                check_at = Instant::now();
+                                continue;
+                            }
+                        }
                     }
                     State::Running
                 } else {
                     if active.take().is_some() {
                         self.meters.output.store(FLOOR_DB.to_bits(), Relaxed);
                     }
+                    *retry_delay = FIRST_RETRY;
                     State::WaitingForListener
                 };
-                if state != next_state {
-                    state = next_state;
-                    self.report(Message::State(state));
-                }
+                self.set_state(next_state);
                 check_at = now + interval;
             }
 
-            if let Some((capture, output)) = &mut active {
+            if let Some(streams) = &mut active {
                 let params = self.controls.load();
-                if capture.pipeline.needs_gate_buffer(params.gate) {
+                if streams.capture.pipeline.needs_gate_buffer(params.gate) {
                     // Reopen the streams to prime lookahead before applying the gate.
                     active = None;
                     check_at = Instant::now();
                     continue;
                 }
-                output.check()?;
-                if capture.tick(params, &self.meters, &mut self.telemetry, |audio| {
-                    output.write(audio)
-                })? {
-                    continue;
+                let processed = streams.check(&self.meters, now).and_then(|()| {
+                    streams
+                        .capture
+                        .tick(params, &self.meters, &mut self.telemetry, |audio| {
+                            streams.output.write(audio)
+                        })
+                });
+                match processed {
+                    Ok(true) => {
+                        *retry_delay = FIRST_RETRY;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        active = None;
+                        self.wait_to_reconnect(error, retry_delay)?;
+                        check_at = Instant::now();
+                        continue;
+                    }
                 }
             }
 
@@ -594,6 +696,113 @@ impl Worker {
         }
         Ok(())
     }
+
+    fn open_streams(&self, input: &str, routing: &Routing, template: &Pipeline) -> Result<Streams> {
+        let input = device(input, true).context("Find the selected microphone")?;
+        let destination = routing.destination()?;
+        #[cfg(target_os = "linux")]
+        let pulse = virtual_mic::StreamDevices::new(&input.id()?, &destination.id()?)?;
+        let output = Output::open(destination, self.meters.clone())?;
+        let capture = Active::new(
+            input,
+            template.for_capture(self.controls.load().gate),
+            self.meters.clone(),
+        )?;
+        Ok(Streams {
+            capture,
+            output,
+            capture_activity: StreamActivity::new(self.meters.capture_frames.load(Relaxed)),
+            playback_activity: StreamActivity::new(self.meters.playback_frames.load(Relaxed)),
+            #[cfg(target_os = "linux")]
+            pulse,
+        })
+    }
+}
+
+fn can_reconnect(error: &anyhow::Error) -> bool {
+    if let Some(error) = error.downcast_ref::<cpal::Error>() {
+        return matches!(
+            error.kind(),
+            ErrorKind::DeviceNotAvailable
+                | ErrorKind::DeviceBusy
+                | ErrorKind::HostUnavailable
+                | ErrorKind::StreamInvalidated
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        virtual_mic::can_reconnect(error)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        wasapi::can_reconnect(error)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    false
+}
+
+struct Streams {
+    capture: Active,
+    output: Output,
+    capture_activity: StreamActivity,
+    playback_activity: StreamActivity,
+    #[cfg(target_os = "linux")]
+    pulse: Option<virtual_mic::StreamDevices>,
+}
+
+impl Streams {
+    fn check(&mut self, meters: &Meters, now: Instant) -> Result<()> {
+        self.output.check()?;
+        #[cfg(target_os = "linux")]
+        if let Some(devices) = &mut self.pulse {
+            devices.check(now)?;
+        }
+        self.capture_activity
+            .check(meters.capture_frames.load(Relaxed), now)
+            .context("Microphone stream stopped delivering audio")?;
+        self.playback_activity
+            .check(meters.playback_frames.load(Relaxed), now)
+            .context("Output stream stopped requesting audio")
+    }
+}
+
+struct StreamActivity {
+    frames: u32,
+    last_progress: Instant,
+}
+
+impl StreamActivity {
+    fn new(frames: u32) -> Self {
+        Self {
+            frames,
+            last_progress: Instant::now(),
+        }
+    }
+
+    fn check(&mut self, frames: u32, now: Instant) -> Result<()> {
+        if frames != self.frames {
+            self.frames = frames;
+            self.last_progress = now;
+        } else if now.saturating_duration_since(self.last_progress) >= Duration::from_secs(3) {
+            // Some drivers stop calling back after suspend without reporting an error.
+            return Err(cpal::Error::from(ErrorKind::StreamInvalidated).into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn loss_of_callbacks_requires_reconnecting() -> Result<()> {
+    let mut activity = StreamActivity::new(0);
+    let start = activity.last_progress;
+    activity.check(480, start + Duration::from_secs(2))?;
+    activity.check(480, start + Duration::from_secs(4))?;
+    let error = activity
+        .check(480, start + Duration::from_secs(5))
+        .unwrap_err();
+    assert!(can_reconnect(&error));
+    Ok(())
 }
 
 enum Routing {
@@ -606,25 +815,33 @@ enum Routing {
 }
 
 impl Routing {
-    fn open(route: Option<Route>, listener: Option<&Listener>) -> Result<Self> {
-        let _ = listener;
+    fn open(
+        route: Option<&Route>,
+        listener: Option<&Listener>,
+        signal: &Arc<ListenerSignal>,
+    ) -> Result<Self> {
+        let _ = (listener, signal);
         match route {
             Some(Route::Hardware(id)) => {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 if let Some(Listener::Device(listener)) = listener {
-                    let watch =
-                        CaptureWatch::for_input(listener).context("Open listener device")?;
-                    return Ok(Self::WatchedOutput(id, watch));
+                    let watch = CaptureWatch::for_input(listener, signal)
+                        .context("Open listener device")?;
+                    return Ok(Self::WatchedOutput(id.clone(), watch));
                 }
-                Ok(Self::Hardware(id))
+                Ok(Self::Hardware(id.clone()))
             }
             #[cfg(target_os = "linux")]
-            Some(Route::VirtualMic) => Ok(Self::Virtual(
-                virtual_mic::VirtualMic::new()?,
-                matches!(listener, Some(Listener::VirtualMic)),
-            )),
+            Some(Route::VirtualMic) => {
+                let mut endpoint = virtual_mic::VirtualMic::new()?;
+                let watched = matches!(listener, Some(Listener::VirtualMic));
+                if watched {
+                    endpoint.watch_listener(signal);
+                }
+                Ok(Self::Virtual(endpoint, watched))
+            }
             #[cfg(not(target_os = "linux"))]
-            Some(Route::VirtualMic) => bail!("Choose a playback device for your output"),
+            Some(Route::VirtualMic) => anyhow::bail!("Choose a playback device for your output"),
             None => Ok(Self::DefaultOutput),
         }
     }
@@ -637,14 +854,14 @@ impl Routing {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::WatchedOutput(_, watch) => (
                 watch.is_listened_to().context("Check listener device")?,
-                Duration::from_millis(100),
+                watch.poll_interval(),
             ),
             #[cfg(target_os = "linux")]
             Self::Virtual(endpoint, true) => (
                 endpoint
                     .is_listened_to()
                     .context("Check who is recording the virtual mic")?,
-                virtual_mic::POLL_INTERVAL,
+                endpoint.poll_interval(),
             ),
         })
     }
@@ -659,12 +876,21 @@ impl Routing {
             Self::DefaultOutput => {
                 let output = cpal::default_host()
                     .default_output_device()
+                    .ok_or_else(|| cpal::Error::from(ErrorKind::DeviceNotAvailable))
                     .context("No default playback device")?;
                 let id = output.id()?;
                 ensure!(selectable(&id, false), "Choose a system playback device");
                 Ok(output)
             }
         }
+    }
+
+    fn check_endpoint(&mut self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Self::Virtual(endpoint, _) = self {
+            endpoint.check()?;
+        }
+        Ok(())
     }
 }
 
@@ -675,18 +901,20 @@ struct Output {
     rate: usize,
     drift: Drift,
     meters: Arc<Meters>,
-    errors: Receiver<String>,
+    errors: Receiver<anyhow::Error>,
 }
 
 impl Output {
     fn open(device: Device, meters: Arc<Meters>) -> Result<Self> {
         let (error_tx, errors) = mpsc::sync_channel(2);
-        meters.playback_quantum.store(0, Relaxed);
         let config = device
             .default_output_config()
             .context("Read output format")?;
         let rate = config.sample_rate() as usize;
         ensure!(rate >= 8_000, "Unsupported audio sample rate");
+        meters
+            .playback_target
+            .store(PlaybackQueue::initial_target(rate) as u32, Relaxed);
         let (queue, receiver) = RingBuffer::new(rate / 4);
         let stream = open_playback(
             &device,
@@ -711,14 +939,13 @@ impl Output {
 
     fn check(&self) -> Result<()> {
         if let Ok(error) = self.errors.try_recv() {
-            bail!("{error}");
+            return Err(error);
         }
         Ok(())
     }
 
     fn write(&mut self, audio: &Frame) -> Result<()> {
-        let quantum = self.meters.playback_quantum.load(Relaxed) as usize;
-        let target = queue_target(self.rate, quantum);
+        let target = self.meters.playback_target.load(Relaxed) as usize;
         let queued = self.queue.buffer().capacity() - self.queue.slots();
         let trim = self.drift.trim(queued, target, self.rate);
         self.converter.trim(trim)?;
@@ -734,7 +961,7 @@ impl Output {
 struct Active {
     _capture: Stream,
     input: Consumer<f32>,
-    errors: Receiver<String>,
+    errors: Receiver<anyhow::Error>,
     pipeline: Pipeline,
     input_converter: Option<Converter>,
     input_buffer: Vec<f32>,
@@ -794,7 +1021,7 @@ impl Active {
         mut send: impl FnMut(&Frame) -> Result<()>,
     ) -> Result<bool> {
         if let Ok(error) = self.errors.try_recv() {
-            bail!("{error}");
+            return Err(error);
         }
 
         let backlog = self.input.slots();
@@ -834,10 +1061,6 @@ impl Active {
         }
         Ok(true)
     }
-}
-
-fn queue_target(rate: usize, quantum: usize) -> usize {
-    (rate / 40).max(quantum + rate / 100).min(rate / 5)
 }
 
 fn stream_config(device: &Device, supported: &SupportedStreamConfig) -> StreamConfig {
@@ -882,7 +1105,7 @@ fn open_capture(
     format: SampleFormat,
     output: Producer<f32>,
     meters: Arc<Meters>,
-    errors: SyncSender<String>,
+    errors: SyncSender<anyhow::Error>,
 ) -> Result<Stream> {
     pcm_format!(format, capture, device, config, output, meters, errors)
 }
@@ -893,19 +1116,24 @@ fn open_playback(
     format: SampleFormat,
     input: Consumer<f32>,
     meters: Arc<Meters>,
-    errors: SyncSender<String>,
+    errors: SyncSender<anyhow::Error>,
 ) -> Result<Stream> {
     pcm_format!(format, playback, device, config, input, meters, errors)
 }
 
-fn report_error(error: cpal::Error, name: &str, meters: &Meters, errors: &SyncSender<String>) {
+fn report_error(
+    error: cpal::Error,
+    name: &'static str,
+    meters: &Meters,
+    errors: &SyncSender<anyhow::Error>,
+) {
     match error.kind() {
         cpal::ErrorKind::Xrun => {
             meters.underruns.fetch_add(1, Relaxed);
         }
-        cpal::ErrorKind::RealtimeDenied => {}
+        ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged => {}
         _ => {
-            let _ = errors.try_send(format!("{name}: {error}"));
+            let _ = errors.try_send(anyhow::Error::new(error).context(name));
         }
     }
 }
@@ -915,7 +1143,7 @@ fn capture<T>(
     config: StreamConfig,
     mut output: Producer<f32>,
     meters: Arc<Meters>,
-    errors: SyncSender<String>,
+    errors: SyncSender<anyhow::Error>,
 ) -> Result<Stream>
 where
     T: SizedSample,
@@ -928,6 +1156,7 @@ where
         config,
         move |data: &[T], _| {
             let frames = data.len() / channels;
+            meters.capture_frames.fetch_add(frames as u32, Relaxed);
             let take = output.slots().min(frames);
             meters.capture_quantum.fetch_max(frames as u32, Relaxed);
             if let Ok(mut chunk) = output.write_chunk(take) {
@@ -964,7 +1193,7 @@ fn playback<T>(
     config: StreamConfig,
     mut input: Consumer<f32>,
     meters: Arc<Meters>,
-    errors: SyncSender<String>,
+    errors: SyncSender<anyhow::Error>,
 ) -> Result<Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -973,17 +1202,17 @@ where
     let rate = config.sample_rate as usize;
     let error_meters = meters.clone();
     let mut primed = false;
+    let mut buffer = PlaybackQueue::new(rate, Instant::now());
     Ok(device.build_output_stream(
         config,
         move |data: &mut [T], _| {
             data.fill(T::EQUILIBRIUM);
             let frames = data.len() / channels;
-            let quantum = meters
-                .playback_quantum
-                .fetch_max(frames as u32, Relaxed)
-                .max(frames as u32) as usize;
+            meters.playback_frames.fetch_add(frames as u32, Relaxed);
+            let now = Instant::now();
             let available = input.slots();
-            let target = queue_target(rate, quantum);
+            let target = buffer.observe(frames, now);
+            meters.playback_target.store(target as u32, Relaxed);
             if !primed {
                 primed = available >= target;
             }
@@ -1015,6 +1244,9 @@ where
                 if take < frames {
                     primed = false;
                     meters.underruns.fetch_add(1, Relaxed);
+                    meters
+                        .playback_target
+                        .store(buffer.underrun(now) as u32, Relaxed);
                 }
             }
             if measure {

@@ -5,19 +5,24 @@ use std::{
     env,
     ffi::{CStr, CString},
     fs::{self, File, OpenOptions},
-    io::{BufReader, Read},
+    io::{self, BufReader, Read},
+    net::Shutdown,
     os::unix::{fs::OpenOptionsExt, net::UnixStream},
     path::PathBuf,
-    time::Duration,
+    sync::Arc,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use cpal::{DeviceId, HostId};
 use pulseaudio::protocol::{
-    self, AuthParams, AuthReply, Command, CommandTag, GetSourceInfo, LoadModuleParams, ModuleInfo,
-    Prop, Props, PulseError, SetClientNameReply, SourceInfo, SourceOutputInfo, TagStructRead,
-    TagStructReader,
+    self, AuthParams, AuthReply, Command, CommandTag, GetSinkInfo, GetSourceInfo, LoadModuleParams,
+    ModuleInfo, Prop, Props, ProtocolError, PulseError, SetClientNameReply, SinkInfo, SourceInfo,
+    SourceOutputInfo, SubscriptionMask, TagStructRead, TagStructReader,
 };
+
+use super::ListenerSignal;
 
 pub const LABEL: &str = "NoiseTrim Microphone";
 // Keep the system identifiers stable across upgrades so recorders keep their device selection.
@@ -41,9 +46,11 @@ struct Control {
 
 impl Control {
     fn connect() -> Result<Self> {
-        let path = pulseaudio::socket_path_from_env().context(
-            "Start PulseAudio or PipeWire's PulseAudio service to use the virtual microphone",
-        )?;
+        let path = pulseaudio::socket_path_from_env()
+            .ok_or_else(|| cpal::Error::from(cpal::ErrorKind::HostUnavailable))
+            .context(
+                "Start PulseAudio or PipeWire's PulseAudio service to use the virtual microphone",
+            )?;
         let stream = UnixStream::connect(&path)
             .with_context(|| format!("Connect to audio server at {}", path.display()))?;
         stream.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -80,10 +87,7 @@ impl Control {
         Ok(())
     }
 
-    fn reply<T>(
-        &mut self,
-        parse: impl FnOnce(&mut TagStructReader<'_>) -> Result<T>,
-    ) -> Result<Option<T>> {
+    fn read_packet(&mut self) -> Result<Vec<u8>> {
         let descriptor = protocol::read_descriptor(&mut self.socket)?;
         ensure!(
             descriptor.channel == u32::MAX
@@ -92,6 +96,14 @@ impl Control {
         );
         let mut bytes = vec![0; descriptor.length as usize];
         self.socket.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn reply<T>(
+        &mut self,
+        parse: impl FnOnce(&mut TagStructReader<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let bytes = self.read_packet()?;
         let mut payload = bytes.as_slice();
         let mut reader = TagStructReader::new(&mut payload, self.version);
         let tag: CommandTag = reader.read_enum()?;
@@ -135,6 +147,20 @@ impl Control {
             .any(|stream| stream.source_index == source_index && !stream.corked))
     }
 
+    fn source(&mut self, name: &CStr) -> Result<SourceInfo> {
+        self.query(Command::GetSourceInfo(GetSourceInfo {
+            index: None,
+            name: Some(name.to_owned()),
+        }))
+    }
+
+    fn sink(&mut self, name: &CStr) -> Result<SinkInfo> {
+        self.query(Command::GetSinkInfo(GetSinkInfo {
+            index: None,
+            name: Some(name.to_owned()),
+        }))
+    }
+
     fn load(&mut self, name: &CStr, arguments: &str) -> Result<u32> {
         self.send(Command::LoadModule(LoadModuleParams {
             name: name.into(),
@@ -151,31 +177,145 @@ impl Control {
     }
 }
 
+struct ListenerEvents {
+    socket: UnixStream,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl ListenerEvents {
+    fn subscribe(signal: &Arc<ListenerSignal>) -> Result<Self> {
+        // Keep asynchronous events off the synchronous control connection.
+        let mut control = Control::connect()?;
+        control.send(Command::Subscribe(
+            SubscriptionMask::SOURCE_OUTPUT | SubscriptionMask::SOURCE,
+        ))?;
+        control.reply(|_| Ok(()))?;
+        control.socket.get_ref().set_read_timeout(None)?;
+        let socket = control.socket.get_ref().try_clone()?;
+        let signal = signal.clone();
+        let reader = thread::Builder::new()
+            .name("noisetrim-listeners".into())
+            .spawn(move || {
+                while let Ok(packet) = control.read_packet() {
+                    let mut payload = packet.as_slice();
+                    let mut reader = TagStructReader::new(&mut payload, control.version);
+                    if matches!(
+                        reader.read_enum::<CommandTag>(),
+                        Ok(CommandTag::SubscribeEvent)
+                    ) {
+                        signal.notify();
+                    }
+                }
+                signal.notify();
+            })?;
+        Ok(Self {
+            socket,
+            reader: Some(reader),
+        })
+    }
+
+    fn poll_interval(events: Option<&Self>) -> Duration {
+        if events
+            .and_then(|events| events.reader.as_ref())
+            .is_some_and(|reader| !reader.is_finished())
+        {
+            Duration::from_secs(1)
+        } else {
+            POLL_INTERVAL
+        }
+    }
+}
+
+impl Drop for ListenerEvents {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// PulseAudio can move or stop an active stream without a CPAL error callback.
+pub(super) struct StreamDevices {
+    control: Control,
+    source: Option<(CString, u32)>,
+    sink: Option<(CString, u32)>,
+    check_at: Instant,
+}
+
+impl StreamDevices {
+    pub(super) fn new(input: &DeviceId, output: &DeviceId) -> Result<Option<Self>> {
+        let source = (input.host() == HostId::PulseAudio)
+            .then(|| CString::new(input.id()))
+            .transpose()?;
+        let sink = (output.host() == HostId::PulseAudio)
+            .then(|| CString::new(output.id()))
+            .transpose()?;
+        if source.is_none() && sink.is_none() {
+            return Ok(None);
+        }
+        let mut control = Control::connect()?;
+        let source = source
+            .map(|name| control.source(&name).map(|info| (name, info.index)))
+            .transpose()?;
+        let sink = sink
+            .map(|name| control.sink(&name).map(|info| (name, info.index)))
+            .transpose()?;
+        Ok(Some(Self {
+            control,
+            source,
+            sink,
+            check_at: Instant::now() + Duration::from_secs(1),
+        }))
+    }
+
+    pub(super) fn check(&mut self, now: Instant) -> Result<()> {
+        if now < self.check_at {
+            return Ok(());
+        }
+        self.check_at = now + Duration::from_secs(1);
+        if let Some((name, index)) = &self.source
+            && self.control.source(name)?.index != *index
+        {
+            return Err(cpal::Error::from(cpal::ErrorKind::StreamInvalidated).into());
+        }
+        if let Some((name, index)) = &self.sink
+            && self.control.sink(name)?.index != *index
+        {
+            return Err(cpal::Error::from(cpal::ErrorKind::StreamInvalidated).into());
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct CaptureWatch {
     control: Control,
-    source_index: u32,
+    source: CString,
+    events: Option<ListenerEvents>,
 }
 
 impl CaptureWatch {
-    pub(super) fn for_input(input: &str) -> Result<Self> {
+    pub(super) fn for_input(input: &str, signal: &Arc<ListenerSignal>) -> Result<Self> {
         let id: DeviceId = input.parse()?;
         ensure!(
             id.host() == HostId::PulseAudio,
             "Choose a PulseAudio recording device"
         );
-        let mut control = Control::connect()?;
-        let source: SourceInfo = control.query(Command::GetSourceInfo(GetSourceInfo {
-            index: None,
-            name: Some(CString::new(id.id())?),
-        }))?;
         Ok(Self {
-            control,
-            source_index: source.index,
+            control: Control::connect()?,
+            source: CString::new(id.id())?,
+            events: ListenerEvents::subscribe(signal).ok(),
         })
     }
 
     pub(super) fn is_listened_to(&mut self) -> Result<bool> {
-        self.control.has_recorders(self.source_index)
+        // PulseAudio can assign a different index when the same device returns.
+        let source = self.control.source(&self.source)?;
+        self.control.has_recorders(source.index)
+    }
+
+    pub(super) fn poll_interval(&self) -> Duration {
+        ListenerEvents::poll_interval(self.events.as_ref())
     }
 }
 
@@ -184,6 +324,7 @@ pub struct VirtualMic {
     sink_module: Option<u32>,
     source_module: Option<u32>,
     source_index: u32,
+    listener_events: Option<ListenerEvents>,
     _owner: File,
 }
 
@@ -232,6 +373,7 @@ impl VirtualMic {
             sink_module: None,
             source_module: None,
             source_index: 0,
+            listener_events: None,
             _owner: owner,
         };
         // PulseAudio can cap the null sink to 50 ms. PipeWire rejects this
@@ -258,14 +400,7 @@ impl VirtualMic {
         // PipeWire exports the node asynchronously after acknowledging load.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
-            let source: Result<SourceInfo> =
-                endpoint
-                    .control
-                    .query(Command::GetSourceInfo(GetSourceInfo {
-                        index: None,
-                        name: Some(source_name.clone()),
-                    }));
-            match source {
+            match endpoint.control.source(&source_name) {
                 Ok(source) => {
                     endpoint.source_index = source.index;
                     break;
@@ -288,9 +423,59 @@ impl VirtualMic {
         DeviceId::new(HostId::PulseAudio, SINK)
     }
 
+    pub fn check(&mut self) -> Result<()> {
+        let source = self.control.source(c"mic_cleaner_input")?;
+        if source.index != self.source_index {
+            return Err(cpal::Error::from(cpal::ErrorKind::StreamInvalidated).into());
+        }
+        Ok(())
+    }
+
     pub fn is_listened_to(&mut self) -> Result<bool> {
         self.control.has_recorders(self.source_index)
     }
+
+    pub(super) fn watch_listener(&mut self, signal: &Arc<ListenerSignal>) {
+        self.listener_events = ListenerEvents::subscribe(signal).ok();
+    }
+
+    pub(super) fn poll_interval(&self) -> Duration {
+        ListenerEvents::poll_interval(self.listener_events.as_ref())
+    }
+}
+
+pub(super) fn can_reconnect(error: &anyhow::Error) -> bool {
+    if matches!(
+        error.downcast_ref::<ProtocolError>(),
+        Some(
+            ProtocolError::Timeout
+                | ProtocolError::ServerError(
+                    PulseError::NoEntity
+                        | PulseError::ConnectionRefused
+                        | PulseError::ConnectionTerminated
+                        | PulseError::Timeout
+                        | PulseError::Killed
+                )
+        )
+    ) {
+        return true;
+    }
+    error.chain().any(|cause| {
+        cause.downcast_ref::<io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::UnexpectedEof
+            )
+        })
+    })
 }
 
 impl Drop for VirtualMic {
@@ -329,6 +514,52 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         bail!("Virtual microphone did not reach the expected state")
+    }
+
+    #[test]
+    #[ignore = "requires an isolated PulseAudio server and a source playing the speech fixture"]
+    fn reconnects_the_selected_output_when_it_returns() -> Result<()> {
+        let input = env::var("NOISETRIM_TEST_INPUT")?;
+        let mut server = Control::connect()?;
+        let sink_name = "noisetrim_recovery_test";
+        let sink_args = format!("sink_name={sink_name} rate=48000 channels=1 channel_map=mono");
+        let params = Params {
+            gate: false,
+            ..Params::default()
+        };
+        let mut session = Session::start(
+            input,
+            Route::Hardware(format!("pulseaudio:{sink_name}")),
+            params,
+            || {},
+        )?;
+        let wait_state = |session: &mut Session, state| {
+            wait_for(|| {
+                session.update(params);
+                ensure!(session.state != State::Failed, "{:?}", session.error);
+                Ok(session.state == state)
+            })
+        };
+        wait_state(&mut session, State::Reconnecting).context("Wait for the missing output")?;
+        let sink = server.load(c"module-null-sink", &sink_args)?;
+        wait_state(&mut session, State::Running).context("Open the output when it appears")?;
+        wait_for(|| Ok(session.output_db() > -48.0)).context("Play the input fixture")?;
+
+        server.unload(sink)?;
+        wait_state(&mut session, State::Reconnecting).context("Detect the disconnected output")?;
+        let recorders: Vec<SourceOutputInfo> = server.list(Command::GetSourceOutputInfoList)?;
+        assert!(
+            recorders.is_empty(),
+            "Capture stayed open while the output was missing"
+        );
+
+        let sink = server.load(c"module-null-sink", &sink_args)?;
+        wait_state(&mut session, State::Running).context("Resume on the same output")?;
+        wait_for(|| Ok(session.output_db() > -48.0))
+            .context("Play audio again after reconnecting")?;
+        drop(session);
+        server.unload(sink)?;
+        Ok(())
     }
 
     #[test]
@@ -384,6 +615,8 @@ mod tests {
         let mut session = Session::start_virtual_mic_with_listener(input.clone(), params, || {})?;
         wait_state(&mut session, State::WaitingForListener)
             .context("Wait for the virtual source to register")?;
+        let notifications = ListenerSignal::new();
+        let _events = ListenerEvents::subscribe(&notifications)?;
         ensure!(
             capture_count()? == 0 && playback_count()? == 0,
             "Audio streams opened before the selected listener started recording"
@@ -418,8 +651,16 @@ mod tests {
                 && playback_count()? == 0,
             "A corked listener opened audio streams"
         );
+        notifications.take();
+        let started_at = Instant::now();
         client.play()?;
+        wait_for(|| Ok(notifications.take())).context("Receive the listener start notification")?;
         wait_state(&mut session, State::Running).context("Wait for active listener")?;
+        eprintln!("Virtual microphone started in {:?}", started_at.elapsed());
+        ensure!(
+            started_at.elapsed() < Duration::from_millis(500),
+            "Slow listener activation"
+        );
         ensure!(
             capture_count()? == 1,
             "No capture stream for active recording"
@@ -439,9 +680,19 @@ mod tests {
             )
         })?;
 
+        // Let any notifications from NoiseTrim opening its own streams settle.
+        thread::sleep(POLL_INTERVAL);
+        notifications.take();
+        let paused_at = Instant::now();
         client.pause()?;
+        wait_for(|| Ok(notifications.take())).context("Receive the listener pause notification")?;
         wait_state(&mut session, State::WaitingForListener)
             .context("Wait for the paused listener to release audio streams")?;
+        eprintln!("Virtual microphone stopped in {:?}", paused_at.elapsed());
+        ensure!(
+            paused_at.elapsed() < Duration::from_millis(500),
+            "Slow listener release"
+        );
         wait_for(|| Ok(capture_count()? == 0 && playback_count()? == 0))?;
 
         client.play()?;

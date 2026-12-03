@@ -1,24 +1,35 @@
 use std::{
     collections::HashMap,
     process,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    },
+    time::Duration,
 };
 
 use anyhow::{Result, ensure};
 use cpal::{DeviceId, HostId};
 use windows::Win32::{
+    Foundation::{ERROR_NOT_FOUND, RPC_E_DISCONNECTED},
     Media::Audio::{
-        AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl,
-        IAudioSessionControl2, IAudioSessionManager2, IAudioSessionNotification,
-        IAudioSessionNotification_Impl, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator,
-        eCapture,
+        AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED,
+        AUDCLNT_E_SERVICE_NOT_RUNNING, AudioSessionDisconnectReason, AudioSessionState,
+        AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE,
+        IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl,
+        IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl,
+        IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, eCapture,
     },
     System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize,
     },
 };
-use windows_core::{AgileReference, HSTRING, Interface, Ref, implement};
+use windows_core::{
+    AgileReference, BOOL, GUID, HRESULT, HSTRING, Interface, PCWSTR, Ref, implement,
+};
+
+use super::ListenerSignal;
 
 struct ComApartment;
 
@@ -39,40 +50,112 @@ impl Drop for ComApartment {
 type SessionReference = AgileReference<IAudioSessionControl>;
 
 #[implement(IAudioSessionNotification)]
-struct NewSession(Sender<windows_core::Result<SessionReference>>);
+struct NewSession {
+    send: Sender<windows_core::Result<SessionReference>>,
+    signal: Arc<ListenerSignal>,
+}
 
 impl IAudioSessionNotification_Impl for NewSession_Impl {
     fn OnSessionCreated(&self, session: Ref<'_, IAudioSessionControl>) -> windows_core::Result<()> {
-        let _ = self.0.send(session.ok().and_then(AgileReference::new));
+        if self
+            .send
+            .send(session.ok().and_then(AgileReference::new))
+            .is_ok()
+        {
+            self.signal.notify();
+        }
         Ok(())
     }
 }
 
+#[implement(IAudioSessionEvents)]
+struct SessionEvents(Arc<ListenerSignal>);
+
+impl IAudioSessionEvents_Impl for SessionEvents_Impl {
+    fn OnStateChanged(&self, _: AudioSessionState) -> windows_core::Result<()> {
+        self.0.notify();
+        Ok(())
+    }
+
+    fn OnSessionDisconnected(&self, _: AudioSessionDisconnectReason) -> windows_core::Result<()> {
+        self.0.notify();
+        Ok(())
+    }
+
+    fn OnDisplayNameChanged(&self, _: &PCWSTR, _: *const GUID) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnIconPathChanged(&self, _: &PCWSTR, _: *const GUID) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnSimpleVolumeChanged(&self, _: f32, _: BOOL, _: *const GUID) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnChannelVolumeChanged(
+        &self,
+        _: u32,
+        _: *const f32,
+        _: u32,
+        _: *const GUID,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnGroupingParamChanged(&self, _: *const GUID, _: *const GUID) -> windows_core::Result<()> {
+        Ok(())
+    }
+}
+
+struct WatchedSession {
+    control: IAudioSessionControl,
+    events: Option<IAudioSessionEvents>,
+}
+
+impl Drop for WatchedSession {
+    fn drop(&mut self) {
+        if let Some(events) = &self.events {
+            let _ = unsafe { self.control.UnregisterAudioSessionNotification(events) };
+        }
+    }
+}
+
 pub(super) struct CaptureWatch {
+    device: IMMDevice,
     manager: IAudioSessionManager2,
     notifications: IAudioSessionNotification,
     new_sessions: Receiver<windows_core::Result<SessionReference>>,
-    sessions: HashMap<String, IAudioSessionControl>,
+    sessions: HashMap<String, WatchedSession>,
+    signal: Arc<ListenerSignal>,
     // Drop the COM interfaces before uninitializing the apartment.
     _apartment: ComApartment,
 }
 
 impl CaptureWatch {
-    pub(super) fn for_input(input: &str) -> Result<Self> {
+    pub(super) fn for_input(input: &str, signal: &Arc<ListenerSignal>) -> Result<Self> {
         let id: DeviceId = input.parse()?;
         ensure!(
             id.host() == HostId::Wasapi,
             "Choose a Windows recording endpoint"
         );
-        Self::new(&id, ComApartment::new()?)
+        Self::new(&id, ComApartment::new()?, signal)
     }
 
-    fn new(capture: &DeviceId, apartment: ComApartment) -> Result<Self> {
+    fn new(
+        capture: &DeviceId,
+        apartment: ComApartment,
+        signal: &Arc<ListenerSignal>,
+    ) -> Result<Self> {
         // Activate the recording endpoint's session manager without opening a stream.
-        let manager: IAudioSessionManager2 = unsafe {
+        let device = unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let device = enumerator.GetDevice(&HSTRING::from(capture.id()))?;
+            enumerator.GetDevice(&HSTRING::from(capture.id()))?
+        };
+        check_active(&device)?;
+        let manager: IAudioSessionManager2 = unsafe {
             let endpoint: IMMEndpoint = device.cast()?;
             ensure!(
                 endpoint.GetDataFlow()? == eCapture,
@@ -81,13 +164,19 @@ impl CaptureWatch {
             device.Activate(CLSCTX_ALL, None)?
         };
         let (send, new_sessions) = mpsc::channel();
-        let notifications = NewSession(send).into();
+        let notifications = NewSession {
+            send,
+            signal: signal.clone(),
+        }
+        .into();
         unsafe { manager.RegisterSessionNotification(&notifications)? };
         let mut watch = Self {
+            device,
             manager,
             notifications,
             new_sessions,
             sessions: HashMap::new(),
+            signal: signal.clone(),
             _apartment: apartment,
         };
 
@@ -105,18 +194,28 @@ impl CaptureWatch {
             let raw = unsafe { details.GetSessionInstanceIdentifier()? };
             let id = unsafe { raw.to_string() };
             unsafe { CoTaskMemFree(Some(raw.0.cast())) };
-            self.sessions.insert(id?, session);
+            self.sessions.entry(id?).or_insert_with(|| {
+                let events: IAudioSessionEvents = SessionEvents(self.signal.clone()).into();
+                let events = unsafe { session.RegisterAudioSessionNotification(&events) }
+                    .ok()
+                    .map(|()| events);
+                WatchedSession {
+                    control: session,
+                    events,
+                }
+            });
         }
         Ok(())
     }
 
     pub(super) fn is_listened_to(&mut self) -> Result<bool> {
+        check_active(&self.device)?;
         while let Ok(session) = self.new_sessions.try_recv() {
             self.add_session(session?.resolve()?)?;
         }
         let mut listening = false;
         self.sessions
-            .retain(|_, session| match unsafe { session.GetState() } {
+            .retain(|_, session| match unsafe { session.control.GetState() } {
                 Ok(state) if state == AudioSessionStateActive => {
                     listening = true;
                     true
@@ -126,6 +225,42 @@ impl CaptureWatch {
             });
         Ok(listening)
     }
+
+    pub(super) fn poll_interval(&self) -> Duration {
+        if self
+            .sessions
+            .values()
+            .any(|session| session.events.is_none())
+        {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(1)
+        }
+    }
+}
+
+fn check_active(device: &IMMDevice) -> Result<()> {
+    if unsafe { device.GetState()? } != DEVICE_STATE_ACTIVE {
+        return Err(cpal::Error::from(cpal::ErrorKind::DeviceNotAvailable).into());
+    }
+    Ok(())
+}
+
+pub(super) fn can_reconnect(error: &anyhow::Error) -> bool {
+    const RPC_S_SERVER_UNAVAILABLE: u32 = 1722;
+    error
+        .downcast_ref::<windows_core::Error>()
+        .is_some_and(|error| {
+            let code = error.code();
+            matches!(
+                code,
+                AUDCLNT_E_DEVICE_INVALIDATED
+                    | AUDCLNT_E_RESOURCES_INVALIDATED
+                    | AUDCLNT_E_SERVICE_NOT_RUNNING
+                    | RPC_E_DISCONNECTED
+            ) || code == HRESULT::from_win32(ERROR_NOT_FOUND.0)
+                || code == HRESULT::from_win32(RPC_S_SERVER_UNAVAILABLE)
+        })
 }
 
 impl Drop for CaptureWatch {

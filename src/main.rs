@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod gui;
+mod reopen;
 mod startup;
 mod tray;
 mod updates;
@@ -37,15 +38,25 @@ fn main() -> eframe::Result<()> {
     let lock = claim_instance(&data_dir)
         .context("Claim the NoiseTrim instance lock")
         .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+    let start_in_tray = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == startup::TRAY_ARG);
     let Some(_instance) = lock else {
+        if !start_in_tray {
+            let _ = reopen::show_existing(&data_dir);
+        }
         return Ok(());
+    };
+    let reopen = match reopen::Reopen::publish(&data_dir) {
+        Ok(reopen) => Some(reopen),
+        Err(error) => {
+            eprintln!("Prepare window activation: {error:#}");
+            None
+        }
     };
     if let Err(error) = startup::migrate() {
         eprintln!("Update the login startup command: {error:#}");
     }
-    let start_in_tray = std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == startup::TRAY_ARG);
 
     // Use the previous settings file on upgrades until a NoiseTrim file exists.
     let previous_settings = eframe::storage_dir("mic-cleaner")
@@ -77,7 +88,7 @@ fn main() -> eframe::Result<()> {
             persist_window: false,
             ..Default::default()
         },
-        Box::new(move |cc| Ok(Box::new(NoiseTrim::new(cc, &icon, start_in_tray)))),
+        Box::new(move |cc| Ok(Box::new(NoiseTrim::new(cc, &icon, start_in_tray, reopen)))),
     )
 }
 

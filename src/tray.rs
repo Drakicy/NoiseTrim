@@ -2,11 +2,14 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use eframe::egui::{self, ViewportCommand};
 
+use crate::reopen::Reopen;
+
 enum Action {
     Open,
     Close,
 }
 
+#[derive(Clone)]
 struct Events {
     sender: Sender<Action>,
     ctx: egui::Context,
@@ -22,6 +25,7 @@ impl Events {
 
 pub struct Tray {
     native: Option<platform::Handle>,
+    _reopen: Option<Reopen>,
     actions: Receiver<Action>,
     hidden: bool,
     quitting: bool,
@@ -32,14 +36,22 @@ impl Tray {
         cc: &eframe::CreationContext<'_>,
         icon: &egui::IconData,
         start_in_tray: bool,
+        mut reopen: Option<Reopen>,
     ) -> Self {
         let (sender, actions) = mpsc::channel();
         let events = Events {
             sender,
             ctx: cc.egui_ctx.clone(),
         };
+        if let Some(reopen) = &mut reopen {
+            let activation = events.clone();
+            if let Err(error) = reopen.listen(move || activation.send(Action::Open)) {
+                eprintln!("Listen for window activation: {error}");
+            }
+        }
         let mut tray = Self {
             native: platform::Handle::new(cc, icon, events),
+            _reopen: reopen,
             actions,
             hidden: false,
             quitting: false,

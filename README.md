@@ -19,7 +19,9 @@ Get the Windows executable or Linux archive from [NoiseTrim Releases](https://gi
 
 On Linux, choose **NoiseTrim Microphone** as the output in NoiseTrim and as the input in the app you want to use. On Windows, choose a virtual audio cable's playback device as the output in NoiseTrim and select its paired recording device as the input in the other app.
 
-Choose **None** under **Listener device** to process continuously while **On**. Select the recording device as the listener to process on demand. NoiseTrim opens capture and playback when an app starts recording from that device and releases both when the last recorder stops.
+Choose **None** under **Listener device** to process continuously while **On**. Select the recording device as the listener to process on demand. NoiseTrim uses system audio notifications to open capture and playback when an app starts recording from that device and releases both when the last recorder stops.
+
+If a selected audio device disconnects, NoiseTrim retries the same device in the background and resumes when the route is available.
 
 ## Processing controls
 
@@ -53,12 +55,14 @@ flowchart LR
 
 The chain adds 90 ms of processing delay when capture starts with **Voice isolation** on. This includes 30 ms for denoising and 60 ms for the gate to preserve the start of each phrase. Starting with **Voice isolation** off reduces the processing delay to 30 ms. Turning it off during capture keeps the delay steady until the next stream starts. Turning it on from a 30 ms stream briefly restarts capture and playback to prepare the gate buffer. Audio devices and playback buffering can add latency.
 
+The playback queue starts with a target of at least 25 ms and can settle to 20 ms with small, stable playback callbacks. NoiseTrim increases the target for larger callbacks and underruns, then lowers it gradually as playback stabilizes.
+
 ## App settings
 
 - **Start with the system** starts NoiseTrim in the system tray when you sign in. If the tray is unavailable, NoiseTrim opens its window.
 - **Check for updates automatically** checks at launch and once a day while the app runs. **Check now** checks on demand. When an update is available, **Update now** downloads and verifies it, replaces the executable, and reopens NoiseTrim.
 - On desktops with a supported system tray, closing the window keeps NoiseTrim running in the tray. Use **Open** to restore the window or **Close** to quit.
-- NoiseTrim runs one instance per user, even when the window is in the tray.
+- Starting NoiseTrim from its shortcut brings the existing window forward when it is already running.
 
 ## Build and test
 

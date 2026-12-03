@@ -15,7 +15,9 @@ use noisetrim::{
 };
 
 use crate::{
-    APP_NAME, WINDOW_HEIGHT, WINDOW_WIDTH, startup,
+    APP_NAME, WINDOW_HEIGHT, WINDOW_WIDTH,
+    reopen::Reopen,
+    startup,
     tray::Tray,
     updates::{Status, Updates, releases_url},
 };
@@ -109,6 +111,7 @@ impl NoiseTrim {
         cc: &eframe::CreationContext<'_>,
         icon: &egui::IconData,
         start_in_tray: bool,
+        reopen: Option<Reopen>,
     ) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.override_text_color = Some(TEXT);
@@ -155,7 +158,7 @@ impl NoiseTrim {
         if preferences.route == Some(Route::VirtualMic) {
             preferences.route = Route::default_route();
         }
-        let tray = Tray::new(cc, icon, start_in_tray);
+        let tray = Tray::new(cc, icon, start_in_tray, reopen);
         let icon = cc.egui_ctx.load_texture(
             "NoiseTrim icon",
             egui::ColorImage::from_rgba_unmultiplied(
@@ -251,7 +254,7 @@ impl NoiseTrim {
     }
 
     fn start_pending_session(&mut self, ctx: &egui::Context) {
-        if !self.pending_start || self.session.is_some() || !self.has_input() {
+        if !self.pending_start || self.session.is_some() {
             return;
         }
         let Some(input) = &self.preferences.input else {
@@ -261,12 +264,10 @@ impl NoiseTrim {
         let wake = move || ctx.request_repaint();
         let params = self.preferences.params;
         let result = match (self.mode, &self.preferences.route) {
-            (Mode::On, Some(Route::VirtualMic))
-                if self.preferences.virtual_mic_listener && self.can_start() =>
-            {
+            (Mode::On, Some(Route::VirtualMic)) if self.preferences.virtual_mic_listener => {
                 Session::start_virtual_mic_with_listener(input.clone(), params, wake)
             }
-            (Mode::On, Some(route)) if self.can_start() => Session::start_with_listener(
+            (Mode::On, Some(route)) => Session::start_with_listener(
                 input.clone(),
                 route.clone(),
                 self.listener_id().map(str::to_owned),
@@ -287,11 +288,14 @@ impl NoiseTrim {
     }
 
     fn update_audio(&mut self, ctx: &egui::Context) {
+        let mut reconnected = false;
         if let Some(session) = &mut self.session {
             let visible = !self.tray.hidden();
             session.set_metering(visible);
             let previous = session.state;
             session.update(self.preferences.params);
+            reconnected = previous == State::Reconnecting
+                && matches!(session.state, State::Running | State::WaitingForListener);
             while let Ok(levels) = session.levels.pop() {
                 if visible {
                     if self.history.len() == HISTORY {
@@ -319,9 +323,15 @@ impl NoiseTrim {
                 if visible {
                     ctx.request_repaint_after(Duration::from_millis(50));
                 }
-            } else if session.state != State::WaitingForListener {
+            } else if matches!(
+                session.state,
+                State::Starting | State::Stopping | State::Failed
+            ) {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
+        }
+        if reconnected {
+            self.refresh_devices();
         }
     }
 
@@ -380,6 +390,11 @@ impl NoiseTrim {
         let state = self.state();
         let (title, help, status) = match state {
             Some(State::Starting) => ("Starting…", "Preparing the audio models", IN),
+            Some(State::Reconnecting) => (
+                "Reconnecting audio",
+                "Waiting for your selected audio devices.",
+                IN,
+            ),
             Some(State::WaitingForListener) => (
                 "Waiting for listener",
                 "Record from the listener device in your other app.",
