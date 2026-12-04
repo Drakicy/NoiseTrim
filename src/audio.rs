@@ -247,7 +247,7 @@ struct Controls {
     cutoff: AtomicU32,
     attenuation: AtomicI32,
     threshold: AtomicU32,
-    hold_ms: AtomicU32,
+    close_frames: AtomicU32,
     output_gain_db: AtomicI32,
 }
 
@@ -259,7 +259,7 @@ impl Controls {
             cutoff: AtomicU32::new(0),
             attenuation: AtomicI32::new(0),
             threshold: AtomicU32::new(0),
-            hold_ms: AtomicU32::new(0),
+            close_frames: AtomicU32::new(0),
             output_gain_db: AtomicI32::new(0),
         };
         controls.store(params);
@@ -277,7 +277,7 @@ impl Controls {
         self.cutoff.store(params.cutoff.to_bits(), Relaxed);
         self.attenuation.store(params.attenuation, Relaxed);
         self.threshold.store(params.threshold.to_bits(), Relaxed);
-        self.hold_ms.store(params.hold_ms, Relaxed);
+        self.close_frames.store(params.close_frames, Relaxed);
         self.output_gain_db.store(params.output_gain_db, Relaxed);
     }
 
@@ -291,7 +291,7 @@ impl Controls {
             cutoff: f32::from_bits(self.cutoff.load(Relaxed)),
             attenuation: self.attenuation.load(Relaxed),
             threshold: f32::from_bits(self.threshold.load(Relaxed)),
-            hold_ms: self.hold_ms.load(Relaxed),
+            close_frames: self.close_frames.load(Relaxed),
             output_gain_db: self.output_gain_db.load(Relaxed),
         }
     }

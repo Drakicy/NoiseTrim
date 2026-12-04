@@ -25,6 +25,8 @@ fn main() {
     let macros: &[&str] = if env::var_os("NOISETRIM_BUNDLE_LICENSES").is_some() {
         println!("cargo:rerun-if-changed=LICENSE");
         println!("cargo:rerun-if-changed=src/dsp/silero/LICENSE-MIT");
+        println!("cargo:rerun-if-changed=src/dsp/dpdfnet/LICENSE-Apache");
+        println!("cargo:rerun-if-changed=src/dsp/dpdfnet/SOURCE.md");
         println!("cargo:rerun-if-changed=dist/THIRD-PARTY-NOTICES.txt");
         &["BUNDLE_LICENSES"]
     } else {

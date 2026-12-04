@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use noisetrim::{
     audio::{Devices, Dropouts, Endpoint, Route, Session, State},
-    dsp::{FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_GAIN_DB, MIN_GAIN_DB, Params},
+    dsp::{
+        FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_GAIN_DB, MIN_GAIN_DB, Params,
+        silero::{FRAME_MS, MAX_CLOSE_FRAMES, MIN_CLOSE_FRAMES},
+    },
 };
 
 use crate::{
@@ -745,12 +748,7 @@ impl NoiseTrim {
             true,
             |ui| {
                 speech_confidence(ui, &mut params.threshold, probability);
-                slider(
-                    ui,
-                    "Speech hold",
-                    egui::Slider::new(&mut params.hold_ms, 80..=500).suffix(" ms"),
-                )
-                .on_hover_text("Keep audio open briefly between words.");
+                speech_hold(ui, &mut params.close_frames);
             },
         );
     }
@@ -1190,6 +1188,47 @@ fn slider(ui: &mut Ui, label: &str, control: egui::Slider<'_>) -> Response {
     .inner
 }
 
+fn speech_hold(ui: &mut Ui, frames: &mut u32) {
+    ui.horizontal(|ui| {
+        let label = parameter_label(ui, "Speech hold")
+            .on_hover_text("How long the microphone stays open during a pause in speech.");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let size = vec2(30.0, ui.spacing().interact_size.y);
+            if ui
+                .add_enabled(*frames < MAX_CLOSE_FRAMES, Button::new("+").min_size(size))
+                .on_hover_text(format!("Increase speech hold by {FRAME_MS} ms"))
+                .clicked()
+            {
+                *frames += 1;
+            }
+            let mut hold_ms = *frames * FRAME_MS;
+            let changed = editable(ui, |ui| {
+                ui.add_sized(
+                    vec2(PARAMETER_VALUE_WIDTH, size.y),
+                    egui::DragValue::new(&mut hold_ms)
+                        .range(MIN_CLOSE_FRAMES * FRAME_MS..=MAX_CLOSE_FRAMES * FRAME_MS)
+                        .speed(f64::from(FRAME_MS))
+                        .suffix(" ms")
+                        .update_while_editing(false),
+                )
+                .labelled_by(label.id)
+            })
+            .changed();
+            if changed {
+                *frames = (hold_ms + FRAME_MS / 2) / FRAME_MS;
+            }
+            if ui
+                .add_enabled(*frames > MIN_CLOSE_FRAMES, Button::new("−").min_size(size))
+                .on_hover_text(format!("Decrease speech hold by {FRAME_MS} ms"))
+                .clicked()
+            {
+                *frames -= 1;
+            }
+        });
+    });
+}
+
 fn speech_confidence(ui: &mut Ui, threshold: &mut f32, probability: Option<f32>) {
     ui.horizontal(|ui| {
         let label = parameter_label(ui, "Speech threshold");
@@ -1218,7 +1257,7 @@ fn speech_confidence(ui: &mut Ui, threshold: &mut f32, probability: Option<f32>)
             })
             .inner
             .labelled_by(label.id)
-            .on_hover_text("Drag the marker to adjust the speech threshold.");
+            .on_hover_text("The gate opens after one speech frame. The closing threshold is 15 percentage points lower.");
         let field = editable(ui, |ui| {
             ui.add_sized(
                 field_size,

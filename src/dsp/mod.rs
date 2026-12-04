@@ -1,5 +1,5 @@
 pub mod butterworth;
-pub mod deepfilternet;
+mod dpdfnet;
 pub mod silero;
 
 use anyhow::Result;
@@ -7,16 +7,18 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use self::{
     butterworth::HighPass,
-    deepfilternet::{DELAY_HOPS, Denoiser},
-    silero::{CHUNK, Decimator, Detector, Gate},
+    dpdfnet::{DELAY_HOPS, Denoiser},
+    silero::{
+        ATTACK_SAMPLES, CHUNK, DEFAULT_CLOSE_FRAMES, Decimator, Detector, FRAME_SAMPLES, Gate,
+        MAX_CLOSE_FRAMES, MIN_CLOSE_FRAMES,
+    },
 };
 
 pub const RATE: usize = 48_000;
 pub const HOP: usize = 480;
-const VAD_FRAME_DELAY_HOPS: usize = 4;
-const ONSET_LOOKAHEAD_HOPS: usize = 2;
-pub const GATE_DELAY_HOPS: usize = VAD_FRAME_DELAY_HOPS + ONSET_LOOKAHEAD_HOPS;
-pub const DELAY_SAMPLES: usize = (DELAY_HOPS + GATE_DELAY_HOPS) * HOP;
+const DENOISER_DELAY_SAMPLES: usize = DELAY_HOPS * HOP;
+pub const DELAY_SAMPLES: usize = 2 * FRAME_SAMPLES + ATTACK_SAMPLES;
+const GATE_DELAY_SAMPLES: usize = DELAY_SAMPLES - DENOISER_DELAY_SAMPLES;
 pub const FLOOR_DB: f32 = -72.0;
 pub const FULL_ATTENUATION_DB: i32 = 100;
 pub const MIN_GAIN_DB: i32 = -24;
@@ -35,7 +37,7 @@ pub struct Params {
     pub attenuation: i32,
     pub gate: bool,
     pub threshold: f32,
-    pub hold_ms: u32,
+    pub close_frames: u32,
     #[serde(deserialize_with = "deserialize_decibels::<_, 0>")]
     pub output_gain_db: i32,
 }
@@ -50,7 +52,7 @@ impl Default for Params {
             attenuation: FULL_ATTENUATION_DB,
             gate: true,
             threshold: 0.60,
-            hold_ms: 200,
+            close_frames: DEFAULT_CLOSE_FRAMES,
             output_gain_db: 0,
         }
     }
@@ -63,7 +65,7 @@ impl Params {
         self.cutoff = finite_or(self.cutoff, defaults.cutoff).clamp(40.0, 200.0);
         self.attenuation = self.attenuation.clamp(0, FULL_ATTENUATION_DB);
         self.threshold = finite_or(self.threshold, defaults.threshold).clamp(0.20, 0.85);
-        self.hold_ms = self.hold_ms.clamp(80, 500);
+        self.close_frames = self.close_frames.clamp(MIN_CLOSE_FRAMES, MAX_CLOSE_FRAMES);
         self.output_gain_db = self.output_gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
         self
     }
@@ -116,22 +118,26 @@ pub fn db_from_power(power: f32) -> f32 {
 
 #[derive(Clone)]
 struct Delay<const N: usize> {
-    frames: [Frame; N],
+    samples: [f32; N],
     next: usize,
 }
 
 impl<const N: usize> Delay<N> {
     fn new() -> Self {
         Self {
-            frames: [[0.0; HOP]; N],
+            samples: [0.0; N],
             next: 0,
         }
     }
 
-    fn push(&mut self, input: Frame) -> Frame {
-        let delayed = std::mem::replace(&mut self.frames[self.next], input);
-        self.next = (self.next + 1) % N;
-        delayed
+    fn push(&mut self, mut input: Frame) -> Frame {
+        const { assert!(N >= HOP) };
+        let first = HOP.min(N - self.next);
+        let (head, tail) = input.split_at_mut(first);
+        head.swap_with_slice(&mut self.samples[self.next..self.next + first]);
+        tail.swap_with_slice(&mut self.samples[..tail.len()]);
+        self.next = (self.next + HOP) % N;
+        input
     }
 }
 
@@ -175,11 +181,11 @@ pub struct Pipeline {
     input_gain: Gain,
     high_pass: HighPass,
     high_pass_mix: f32,
-    dry_delay: Delay<DELAY_HOPS>,
+    dry_delay: Delay<DENOISER_DELAY_SAMPLES>,
     denoiser: Denoiser,
     denoiser_mix: f32,
     denoiser_warmup: usize,
-    vad_delay: Option<Delay<GATE_DELAY_HOPS>>,
+    vad_delay: Option<Delay<GATE_DELAY_SAMPLES>>,
     detector: Detector,
     decimator: Decimator,
     vad_buffer: [f32; CHUNK],
@@ -214,7 +220,6 @@ impl Pipeline {
         })
     }
 
-    /// Select the delay for a fresh capture using the current settings.
     pub(crate) fn for_capture(&self, gate_enabled: bool) -> Self {
         let mut pipeline = self.clone();
         pipeline.vad_delay = gate_enabled.then(Delay::new);
@@ -230,7 +235,7 @@ impl Pipeline {
         if self.vad_delay.is_some() {
             DELAY_SAMPLES
         } else {
-            DELAY_HOPS * HOP
+            DENOISER_DELAY_SAMPLES
         }
     }
 
@@ -262,53 +267,56 @@ impl Pipeline {
         let denoise = params.denoise && params.attenuation > 0;
         if denoise || self.denoiser_mix > 0.0 {
             if self.denoiser_warmup == DENOISER_RESTART_HOPS {
-                self.denoiser.reset_input_level();
+                self.denoiser.reset();
             }
-            // libDF's zero-limit fast path returns undelayed input. Fade out
-            // the last enhancement against our delay-matched bypass instead.
-            let attenuation = if denoise {
-                params.attenuation as f32
+            self.denoiser.process(&filtered, &mut denoised)?;
+            let target = if !denoise || self.denoiser_warmup != 0 {
+                0.0
+            } else if params.attenuation == FULL_ATTENUATION_DB {
+                1.0
             } else {
-                self.denoiser.attenuation()
+                1.0 - 10.0_f32.powf(-(params.attenuation as f32) / 20.0)
             };
-            self.denoiser
-                .process(&filtered, &mut denoised, attenuation)?;
-            let target = f32::from(denoise && self.denoiser_warmup == 0);
             blend(&dry, &mut denoised, &mut self.denoiser_mix, target);
             self.denoiser_warmup = self.denoiser_warmup.saturating_sub(1);
         } else {
             self.denoiser_warmup = DENOISER_RESTART_HOPS;
         }
 
-        let (delayed, mut output) = if let Some(delay) = &mut self.vad_delay {
-            let delayed = delay.push(denoised);
-            let mut output = delayed;
-            if params.gate != self.gate_was_enabled {
-                self.detector.reset()?;
-                self.decimator.reset();
-                self.vad_fill = 0;
-                self.last_probability = None;
-                self.gate.reset_decision();
-                self.gate_was_enabled = params.gate;
-            }
+        if params.gate != self.gate_was_enabled {
+            self.detector.reset()?;
+            self.decimator.reset();
+            self.vad_fill = 0;
+            self.last_probability = None;
+            self.gate.reset_decision();
+            self.gate_was_enabled = params.gate;
+        }
+
+        let gate_input = if let Some(delay) = &mut self.vad_delay {
+            delay.push(denoised)
+        } else {
+            denoised
+        };
+        let mut output = gate_input;
+        if self.vad_delay.is_some() && (params.gate || !self.gate.at_unity()) {
             // Detect speech before denoising so the gate can open on the first syllable.
             for (incoming, sample) in filtered.into_iter().zip(&mut output) {
-                if params.gate {
-                    self.push_vad(incoming, params)?;
-                }
                 *sample = (*sample * self.gate.next_gain(params.gate)).clamp(-1.0, 1.0);
+                // A frame decision can affect the output starting at the next sample.
+                if params.gate {
+                    self.push_vad(incoming, params.threshold, params.close_frames)?;
+                }
             }
-            (delayed, output)
         } else {
-            (denoised, denoised.map(|sample| sample.clamp(-1.0, 1.0)))
-        };
+            output = gate_input.map(|sample| sample.clamp(-1.0, 1.0));
+        }
 
         let levels = if measure {
             Levels {
                 stages: [
                     [rms(&input), rms(&filtered)],
                     [rms(&dry), rms(&denoised)],
-                    [rms(&delayed), rms(&output)],
+                    [rms(&gate_input), rms(&output)],
                 ],
                 probability: self.last_probability,
             }
@@ -319,21 +327,16 @@ impl Pipeline {
         Ok((output, levels))
     }
 
-    fn push_vad(&mut self, sample: f32, params: Params) -> Result<()> {
+    fn push_vad(&mut self, sample: f32, threshold: f32, close_frames: u32) -> Result<()> {
         if let Some(decimated) = self.decimator.push(sample) {
             self.vad_buffer[self.vad_fill] = decimated;
             self.vad_fill += 1;
             if self.vad_fill == CHUNK {
                 let probability = self.detector.probability(&self.vad_buffer)?;
+                let previous_probability = self.last_probability.unwrap_or_default();
+                self.gate
+                    .update(probability, previous_probability, threshold, close_frames);
                 self.last_probability = Some(probability);
-                self.gate.update(
-                    probability,
-                    params.threshold,
-                    // Offset the earlier detection and extra buffer so the
-                    // configured hold still protects the end of each phrase.
-                    params.hold_ms as usize * RATE / 1_000
-                        + (DELAY_HOPS + ONSET_LOOKAHEAD_HOPS) * HOP,
-                );
                 self.vad_fill = 0;
             }
         }
@@ -371,5 +374,9 @@ fn blend(dry: &Frame, wet: &mut Frame, mix: &mut f32, target: f32) {
         *mix = target;
     } else if target == 0.0 {
         *wet = *dry;
+    } else if target < 1.0 {
+        for (&x, y) in dry.iter().zip(wet) {
+            *y = x + (*y - x) * target;
+        }
     }
 }

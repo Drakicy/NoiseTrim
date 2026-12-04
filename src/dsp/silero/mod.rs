@@ -5,14 +5,20 @@ use std::{f64::consts::PI, io::Cursor, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use tract_onnx::prelude::*;
 
-use super::{RATE, tracked_input_gain};
+use super::{DELAY_SAMPLES, RATE, tracked_input_gain};
 
 pub const CHUNK: usize = 512;
+pub const FRAME_MS: u32 = CHUNK as u32 * 1_000 / 16_000;
+pub const MIN_CLOSE_FRAMES: u32 = 1;
+pub const MAX_CLOSE_FRAMES: u32 = 16;
+pub(super) const DEFAULT_CLOSE_FRAMES: u32 = 4;
+pub(super) const STRIDE: usize = 3;
+pub(super) const FRAME_SAMPLES: usize = CHUNK * STRIDE;
+pub(super) const ATTACK_SAMPLES: usize = RATE * 8 / 1_000;
 const CONTEXT: usize = 64;
 const TAPS: usize = 63;
-const STRIDE: usize = 3;
-const ATTACK_STEP: f32 = 1.0 / (RATE * 15 / 1_000) as f32;
-const RELEASE_STEP: f32 = 1.0 / (RATE * 100 / 1_000) as f32;
+const RELEASE_SAMPLES: usize = RATE * 32 / 1_000;
+const FULL_GAIN: usize = ATTACK_SAMPLES * RELEASE_SAMPLES;
 const TARGET_RMS: f32 = 0.025_119; // −32 dBFS
 const POWER_DECAY_PER_CHUNK: f32 = 0.956_75; // 6 dB/s at one 32 ms chunk per decision
 const MODEL: &[u8] = include_bytes!("silero_vad_16k_op15.onnx");
@@ -135,48 +141,70 @@ impl Decimator {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Gate {
     open: bool,
-    remaining: usize,
-    gain: f32,
-}
-
-impl Default for Gate {
-    fn default() -> Self {
-        Self {
-            open: false,
-            remaining: 0,
-            gain: 0.0,
-        }
-    }
+    quiet_frames: u32,
+    opening_wait: usize,
+    buffered_speech: usize,
+    gain: usize,
 }
 
 impl Gate {
-    pub fn update(&mut self, probability: f32, threshold: f32, hold_samples: usize) {
+    pub fn update(
+        &mut self,
+        probability: f32,
+        previous_probability: f32,
+        threshold: f32,
+        close_frames: u32,
+    ) {
         let close_threshold = (threshold - 0.15).max(0.01);
-        if probability >= threshold || (self.open && probability >= close_threshold) {
+        let active_threshold = if self.open {
+            close_threshold
+        } else {
+            threshold
+        };
+        if probability >= active_threshold {
+            if !self.open && self.buffered_speech == 0 {
+                let lead = ((previous_probability - close_threshold)
+                    / (threshold - close_threshold))
+                    .clamp(0.0, 1.0);
+                self.opening_wait = ((1.0 - lead) * FRAME_SAMPLES as f32).round() as usize;
+            }
             self.open = true;
-            self.remaining = hold_samples;
+            self.quiet_frames = 0;
+            self.buffered_speech = DELAY_SAMPLES;
+        } else if self.open {
+            self.quiet_frames += 1;
+            if self.quiet_frames >= close_frames {
+                self.open = false;
+                self.quiet_frames = 0;
+            }
         }
+    }
+
+    pub(super) fn at_unity(&self) -> bool {
+        self.gain == FULL_GAIN
     }
 
     pub fn next_gain(&mut self, enabled: bool) -> f32 {
-        if self.remaining == 0 {
-            self.open = false;
-        }
-        self.remaining = self.remaining.saturating_sub(1);
-        let target_open = self.open || !enabled;
-        self.gain = if target_open {
-            (self.gain + ATTACK_STEP).min(1.0)
+        // A short hold can expire while an accepted speech frame is still buffered.
+        let open = !enabled || ((self.open || self.buffered_speech != 0) && self.opening_wait == 0);
+        self.opening_wait = self.opening_wait.saturating_sub(1);
+        self.buffered_speech = self.buffered_speech.saturating_sub(1);
+        // Integer steps reach unity and silence exactly, including after a reversal.
+        self.gain = if open {
+            (self.gain + RELEASE_SAMPLES).min(FULL_GAIN)
         } else {
-            (self.gain - RELEASE_STEP).max(0.0)
+            self.gain.saturating_sub(ATTACK_SAMPLES)
         };
-        self.gain
+        self.gain as f32 / FULL_GAIN as f32
     }
 
     pub fn reset_decision(&mut self) {
-        self.remaining = 0;
+        self.quiet_frames = 0;
         self.open = false;
+        self.opening_wait = 0;
+        self.buffered_speech = 0;
     }
 }

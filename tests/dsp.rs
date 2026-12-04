@@ -3,7 +3,6 @@ use std::{f32::consts::TAU, io::Cursor, time::Instant};
 use noisetrim::dsp::{
     DELAY_SAMPLES, Frame, HOP, Params, Pipeline, RATE,
     butterworth::HighPass,
-    deepfilternet::{DELAY_HOPS, Denoiser},
     rms,
     silero::{CHUNK, Decimator, Detector, Gate},
 };
@@ -56,8 +55,18 @@ fn butterworth_response() {
 }
 
 #[test]
-fn deepfilternet_reduces_stationary_noise_and_respects_the_limit() {
-    let mut moderate = Denoiser::new().unwrap();
+fn dpdfnet_reduces_stationary_noise_and_respects_the_limit() {
+    let moderate_params = Params {
+        high_pass: false,
+        gate: false,
+        attenuation: 6,
+        ..Params::default()
+    };
+    let strong_params = Params {
+        attenuation: 48,
+        ..moderate_params
+    };
+    let mut moderate = Pipeline::new(moderate_params).unwrap();
     let mut strong = moderate.clone();
     let voice = speech();
     let mut seed = 8;
@@ -76,10 +85,8 @@ fn deepfilternet_reduces_stationary_noise_and_respects_the_limit() {
                 hiss
             }
         });
-        let mut wet = [0.0; HOP];
-        let mut soft = [0.0; HOP];
-        strong.process(&input, &mut wet, 48.0).unwrap();
-        moderate.process(&input, &mut soft, 6.0).unwrap();
+        let (wet, _) = strong.process(&input, strong_params).unwrap();
+        let (soft, _) = moderate.process(&input, moderate_params).unwrap();
         assert!(wet.iter().chain(&soft).all(|s| s.is_finite()));
         if (10..210).contains(&hop) {
             speech_power += powers(&wet);
@@ -93,7 +100,7 @@ fn deepfilternet_reduces_stationary_noise_and_respects_the_limit() {
     let moderate_db = 10.0 * (moderate_power / dry_power).log10();
     let strong_db = 10.0 * (strong_power / dry_power).log10();
     eprintln!(
-        "DeepFilterNet noise RMS difference: {moderate_db:.2} dB at 6 dB limit, {strong_db:.2} dB at 48 dB limit"
+        "DPDFNet-2 noise RMS difference: {moderate_db:.2} dB at 6 dB limit, {strong_db:.2} dB at 48 dB limit"
     );
     assert!(speech_power > 1.0);
     assert!((-7.5..=-3.0).contains(&moderate_db));
@@ -187,30 +194,83 @@ fn silero_decimator_preserves_voice_and_rejects_high_frequencies() {
 }
 
 #[test]
-fn voice_gate_holds_and_fades() {
-    let attack_samples = RATE * 15 / 1_000;
-    let release_samples = RATE * 100 / 1_000;
-    let hold_ms = Params::default().hold_ms;
-    assert_eq!(hold_ms, 200);
-    let hold_samples = RATE * hold_ms as usize / 1_000;
-
+fn voice_gate_opens_on_one_frame_holds_and_fades() {
+    let frame_samples = RATE * 32 / 1_000;
+    let attack_samples = RATE * 8 / 1_000;
+    let release_samples = RATE * 32 / 1_000;
+    let threshold = 0.6;
+    let close_frames = Params::default().close_frames;
+    assert_eq!(close_frames, 4);
     let mut gate = Gate::default();
     assert_eq!(gate.next_gain(true), 0.0);
-    gate.update(0.8, 0.5, hold_samples);
-    for sample in 1..=attack_samples {
-        let expected = sample as f32 / attack_samples as f32;
+    gate.update(0.59, 0.0, threshold, close_frames);
+    for _ in 0..frame_samples {
+        assert_eq!(gate.next_gain(true), 0.0);
+    }
+
+    gate.update(0.6, 0.59, threshold, close_frames);
+    for _ in 0..102 {
+        assert_eq!(gate.next_gain(true), 0.0);
+    }
+    for index in 1..=attack_samples {
+        let expected = index as f32 / attack_samples as f32;
         assert!((gate.next_gain(true) - expected).abs() < 1e-4);
     }
-    // At a 50% opening threshold, 35.5% keeps an existing voice open.
-    gate.update(0.355, 0.5, hold_samples);
-    for _ in 0..hold_samples {
-        assert_eq!(gate.next_gain(true), 1.0);
+    // A score between the two thresholds resets a pending closure.
+    for probability in [0.44, 0.44, 0.44, 0.50, 0.44, 0.44, 0.44] {
+        gate.update(probability, 0.0, threshold, close_frames);
+        for _ in 0..frame_samples {
+            assert_eq!(gate.next_gain(true), 1.0);
+        }
     }
-    for sample in 1..=release_samples {
-        let expected = 1.0 - sample as f32 / release_samples as f32;
+
+    gate.update(0.44, 0.44, threshold, close_frames);
+    for index in 1..=release_samples {
+        let expected = 1.0 - index as f32 / release_samples as f32;
         assert!((gate.next_gain(true) - expected).abs() < 1e-4);
     }
     assert_eq!(gate.next_gain(true), 0.0);
+
+    gate.update(0.8, 0.59, threshold, close_frames);
+    gate.reset_decision();
+    assert_eq!(gate.next_gain(true), 0.0);
+
+    gate.update(0.8, 0.0, threshold, close_frames);
+    for _ in 0..DELAY_SAMPLES {
+        gate.next_gain(true);
+    }
+    gate.update(0.44, 0.8, threshold, close_frames);
+    assert_eq!(gate.next_gain(true), 1.0);
+    // Lowering speech hold applies to the low-confidence streak in progress.
+    gate.update(0.44, 0.44, threshold, 1);
+    assert!(gate.next_gain(true) < 1.0);
+}
+
+#[test]
+fn voice_gate_uses_buffered_lead_in_and_plays_one_frame_with_minimum_hold() {
+    let frame_samples = RATE * 32 / 1_000;
+    let attack_samples = RATE * 8 / 1_000;
+    for (previous, wait_samples) in [
+        (0.25, frame_samples),
+        (0.45, frame_samples),
+        (0.50, 1_024),
+        (0.55, 512),
+    ] {
+        let mut gate = Gate::default();
+        gate.update(0.60, previous, 0.60, 1);
+        for sample in 0..DELAY_SAMPLES {
+            if sample == frame_samples {
+                gate.update(0.30, 0.60, 0.60, 1);
+            }
+            let expected = sample
+                .saturating_add(1)
+                .saturating_sub(wait_samples)
+                .min(attack_samples) as f32
+                / attack_samples as f32;
+            assert!((gate.next_gain(true) - expected).abs() < 1e-4);
+        }
+        assert!(gate.next_gain(true) < 1.0);
+    }
 }
 
 #[test]
@@ -222,13 +282,13 @@ fn chain_bypass_is_aligned_and_live_switches_skip_inference() {
         ..Params::default()
     };
     let enabled = Params::default();
-    let mut chain = Pipeline::new(Params {
+    let mut with_gate = Pipeline::new(Params {
         gate: true,
         ..bypass
     })
     .unwrap();
     let mut without_gate = Pipeline::new(bypass).unwrap();
-    for (pipeline, expected_ms) in [(&mut chain, 90), (&mut without_gate, 30)] {
+    for (pipeline, expected_ms) in [(&mut with_gate, 72), (&mut without_gate, 50)] {
         let delay = RATE * expected_ms / 1_000;
         assert_eq!(pipeline.delay_samples(), delay);
         let mut input = Vec::new();
@@ -244,12 +304,11 @@ fn chain_bypass_is_aligned_and_live_switches_skip_inference() {
         assert_eq!(input[..input.len() - delay], output[delay..]);
     }
 
+    let mut chain = with_gate;
     for hop in 0..60 {
         let (clean, levels) = chain.process(&tone(hop, 440.0, 0.1), enabled).unwrap();
         assert!(clean.iter().all(|x| x.is_finite()));
-        if hop >= DELAY_HOPS + 4 {
-            assert!(levels.probability.is_some());
-        }
+        assert_eq!(levels.probability.is_some(), hop >= 3);
     }
     assert!(
         chain
@@ -266,14 +325,12 @@ fn chain_bypass_is_aligned_and_live_switches_skip_inference() {
         ..bypass
     };
     let pulse = [0.125; HOP];
-    chain.process(&pulse, zero_attenuation).unwrap();
-    for _ in 1..chain.delay_samples() / HOP {
-        chain.process(&[0.0; HOP], zero_attenuation).unwrap();
+    let delay = chain.delay_samples();
+    let mut output = chain.process(&pulse, zero_attenuation).unwrap().0.to_vec();
+    while output.len() < delay + HOP {
+        output.extend(chain.process(&[0.0; HOP], zero_attenuation).unwrap().0);
     }
-    assert_eq!(
-        chain.process(&[0.0; HOP], zero_attenuation).unwrap().0,
-        pulse
-    );
+    assert_eq!(output[delay..delay + HOP], pulse);
 }
 
 #[test]

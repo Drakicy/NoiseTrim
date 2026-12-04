@@ -1,6 +1,6 @@
 use std::{f32::consts::TAU, path::Path};
 
-use noisetrim::dsp::{HOP, Params, Pipeline, RATE, silero::CHUNK};
+use noisetrim::dsp::{DELAY_SAMPLES, HOP, Params, Pipeline, RATE, silero::CHUNK};
 
 const SAMPLES_PER_MS: usize = RATE / 1_000;
 const VAD_WINDOW_MS: usize = CHUNK * 1_000 / 16_000;
@@ -219,121 +219,155 @@ fn noise_reduction_improves_the_paired_recordings() {
     );
 }
 
-#[test]
-fn voice_gate_preserves_paired_speech_onsets_after_a_pause() {
-    let params = Params::default();
+fn score_gate_pair(
+    pair: &SpeechPair,
+    template: &Pipeline,
+    params: Params,
+) -> ([usize; 2], Vec<String>) {
     let bypass = Params {
         gate: false,
         ..params
     };
-    let template = Pipeline::new(params).unwrap();
     let delay = template.delay_samples();
-    eprintln!("Voice gate at {} ms DSP delay", delay / SAMPLES_PER_MS);
     let mut failures = Vec::new();
     let mut attenuated_onsets = [0, 0];
+    let (clean, noisy) = pair.audio();
+    let trim = pair.onset_ms * SAMPLES_PER_MS - LEAD_IN;
+    let gain =
+        (QUIET_SPEECH_RMS / (energy(&clean[trim..]) / (clean.len() - trim) as f64).sqrt()) as f32;
+    // The aligned pair lets the pause carry the same background as the noisy speech.
+    let speech_gain = speech_scale(&noisy, &clean) as f32;
+    let noise: Vec<_> = noisy
+        .iter()
+        .zip(&clean)
+        .map(|(mixed, clean)| mixed - speech_gain * clean)
+        .collect();
 
-    for pair in &PAIRS {
-        let (clean, noisy) = pair.audio();
-        let trim = pair.onset_ms * SAMPLES_PER_MS - LEAD_IN;
-        let gain = (QUIET_SPEECH_RMS
-            / (energy(&clean[trim..]) / (clean.len() - trim) as f64).sqrt())
-            as f32;
-        // The aligned pair lets the pause carry the same background as the noisy speech.
-        let speech_gain = speech_scale(&noisy, &clean) as f32;
-        let noise: Vec<_> = noisy
-            .iter()
-            .zip(&clean)
-            .map(|(mixed, clean)| mixed - speech_gain * clean)
-            .collect();
+    let variants = [
+        ("clean", &clean[trim..], &[0.0][..]),
+        ("noisy", &noisy[trim..], &noise[..]),
+    ];
+    for (index, (variant, clip, background)) in variants.into_iter().enumerate() {
+        let mut gated = template.clone();
+        let mut reference = template.clone();
+        let prefix = (clip.len() + PAUSE).next_multiple_of(HOP);
+        let mut pause_power = 0.0;
+        let mut pause_reference = 0.0;
+        for offset in (0..prefix).step_by(HOP) {
+            let frame = std::array::from_fn(|i| {
+                let at = offset + i;
+                let sample = clip
+                    .get(at)
+                    .copied()
+                    .unwrap_or_else(|| background[(at - clip.len()) % background.len()]);
+                sample * gain
+            });
+            let output = gated.process(&frame, params).unwrap().0;
+            let ungated = reference.process(&frame, bypass).unwrap().0;
+            if offset >= prefix - RATE {
+                pause_power += energy(&output);
+                pause_reference += energy(&ungated);
+            }
+        }
 
-        let variants = [
-            ("clean", &clean[trim..], &[0.0][..]),
-            ("noisy", &noisy[trim..], &noise[..]),
-        ];
-        for (index, (variant, clip, background)) in variants.into_iter().enumerate() {
-            let mut gated = template.clone();
-            let mut reference = template.clone();
-            let prefix = (clip.len() + PAUSE).next_multiple_of(HOP);
-            let mut pause_power = 0.0;
-            let mut pause_reference = 0.0;
-            for offset in (0..prefix).step_by(HOP) {
+        let mut worst = 0.0_f64;
+        let mut missed = 0;
+        // Shift the same speech start by 1 ms across the 32 ms Silero window.
+        for phase_ms in 0..VAD_WINDOW_MS {
+            let shift = phase_ms * SAMPLES_PER_MS;
+            let start = shift + LEAD_IN + delay;
+            let end = start + ONSET;
+            let mut gated = gated.clone();
+            let mut reference = reference.clone();
+            let mut onset_power = 0.0;
+            let mut onset_reference = 0.0;
+            for offset in (0..end).step_by(HOP) {
                 let frame = std::array::from_fn(|i| {
                     let at = offset + i;
-                    let sample = clip
-                        .get(at)
-                        .copied()
-                        .unwrap_or_else(|| background[(at - clip.len()) % background.len()]);
-                    sample * gain
+                    if at < shift {
+                        background[(prefix - clip.len() + at) % background.len()] * gain
+                    } else {
+                        clip[at - shift] * gain
+                    }
                 });
                 let output = gated.process(&frame, params).unwrap().0;
                 let ungated = reference.process(&frame, bypass).unwrap().0;
-                if offset >= prefix - RATE {
-                    pause_power += energy(&output);
-                    pause_reference += energy(&ungated);
+                let lo = start.saturating_sub(offset);
+                let hi = HOP.min(end - offset);
+                if lo < hi {
+                    onset_power += energy(&output[lo..hi]);
+                    onset_reference += energy(&ungated[lo..hi]);
                 }
             }
-
-            let mut worst = 0.0_f64;
-            let mut missed = 0;
-            // Shift the same speech start by 1 ms across the 32 ms Silero window.
-            for phase_ms in 0..VAD_WINDOW_MS {
-                let shift = phase_ms * SAMPLES_PER_MS;
-                let start = shift + LEAD_IN + delay;
-                let end = start + ONSET;
-                let mut gated = gated.clone();
-                let mut reference = reference.clone();
-                let mut onset_power = 0.0;
-                let mut onset_reference = 0.0;
-                for offset in (0..end).step_by(HOP) {
-                    let frame = std::array::from_fn(|i| {
-                        let at = offset + i;
-                        if at < shift {
-                            background[(prefix - clip.len() + at) % background.len()] * gain
-                        } else {
-                            clip[at - shift] * gain
-                        }
-                    });
-                    let output = gated.process(&frame, params).unwrap().0;
-                    let ungated = reference.process(&frame, bypass).unwrap().0;
-                    let lo = start.saturating_sub(offset);
-                    let hi = HOP.min(end - offset);
-                    if lo < hi {
-                        onset_power += energy(&output[lo..hi]);
-                        onset_reference += energy(&ungated[lo..hi]);
-                    }
-                }
-                assert!(onset_reference > 0.0, "{} {variant}", pair.name);
-                let loss = db_ratio(onset_power, onset_reference);
-                assert!(!loss.is_nan(), "{} {variant}", pair.name);
-                worst = worst.min(loss);
-                missed += usize::from(loss <= -1.0);
-            }
+            assert!(onset_reference > 0.0, "{} {variant}", pair.name);
+            let loss = db_ratio(onset_power, onset_reference);
+            assert!(!loss.is_nan(), "{} {variant}", pair.name);
+            worst = worst.min(loss);
+            missed += usize::from(loss <= -1.0);
+        }
+        eprintln!(
+            "{} {variant}: worst onset {worst:+.2} dB, {missed}/{VAD_WINDOW_MS} offsets lost at least 1 dB",
+            pair.name
+        );
+        attenuated_onsets[index] += missed;
+        if variant == "noisy" {
+            assert!(pause_reference > 0.0, "{} has no pause noise", pair.name);
+            let pause_db = db_ratio(pause_power, pause_reference);
             eprintln!(
-                "{} {variant}: worst onset {worst:+.2} dB, {missed}/{VAD_WINDOW_MS} offsets lost at least 1 dB",
+                "{}: pause level {pause_db:+.2} dB relative to bypass",
                 pair.name
             );
-            attenuated_onsets[index] += missed;
-            if variant == "noisy" {
-                assert!(pause_reference > 0.0, "{} has no pause noise", pair.name);
-                let pause_db = db_ratio(pause_power, pause_reference);
-                eprintln!(
-                    "{}: pause level {pause_db:+.2} dB relative to bypass",
+            // Both café samples sometimes trigger the speech gate in the pause.
+            let pause_limit_db = match pair.name {
+                "p232_010" | "p257_007" => -2.0,
+                _ => -24.0,
+            };
+            if pause_db > pause_limit_db {
+                failures.push(format!(
+                    "{} pause attenuated by only {pause_db:.2} dB",
                     pair.name
-                );
-                // Both café samples sometimes trigger the speech gate in the pause.
-                let pause_limit_db = match pair.name {
-                    "p232_010" | "p257_007" => -2.0,
-                    _ => -24.0,
-                };
-                if pause_db > pause_limit_db {
-                    failures.push(format!(
-                        "{} pause attenuated by only {pause_db:.2} dB",
-                        pair.name
-                    ));
-                }
+                ));
             }
         }
     }
+    (attenuated_onsets, failures)
+}
+
+#[test]
+fn voice_gate_preserves_paired_speech_onsets_after_a_pause() {
+    let params = Params::default();
+    eprintln!(
+        "Voice gate at {} ms DSP delay",
+        DELAY_SAMPLES / SAMPLES_PER_MS
+    );
+    let mut failures = Vec::new();
+    let mut attenuated_onsets = [0, 0];
+
+    // Each recording has independent recurrent state and tests all 32 frame offsets.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    std::thread::scope(|scope| {
+        let batches: Vec<_> = PAIRS
+            .chunks(PAIRS.len().div_ceil(workers))
+            .map(|pairs| {
+                scope.spawn(move || {
+                    let template = Pipeline::new(params).unwrap();
+                    pairs
+                        .iter()
+                        .map(|pair| score_gate_pair(pair, &template, params))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for batch in batches {
+            for (missed, errors) in batch.join().unwrap() {
+                attenuated_onsets[0] += missed[0];
+                attenuated_onsets[1] += missed[1];
+                failures.extend(errors);
+            }
+        }
+    });
 
     let cases = PAIRS.len() * VAD_WINDOW_MS;
     // At 90 ms the baseline loses at least 1 dB at 20 clean and 32 noisy offsets.

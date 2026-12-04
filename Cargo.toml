@@ -1,6 +1,6 @@
 [package]
 name = "noisetrim"
-version = "1.0.4"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 
@@ -10,12 +10,8 @@ cpal = { version = "0.18.2", features = ["pulseaudio"] }
 eframe = { version = "0.36.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "persistence", "x11", "wayland"] }
 rtrb = "0.3"
 rubato = "0.16"
-ndarray = "0.15"
-deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet.git", rev = "d375b2d8309e0935d165700c91da9de862a99c31", default-features = false, features = ["tract", "default-model"] }
-tract-core = "=0.21.4"
-tract-hir = "=0.21.4"
+realfft = "3.5"
 tract-onnx = "=0.21.4"
-tract-pulse = "=0.21.4"
 
 serde = { version = "1", features = ["derive"] }
 semver = "1"
