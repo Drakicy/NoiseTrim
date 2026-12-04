@@ -19,4 +19,6 @@ The archive names are `clean_testset_wav.zip` and `noisy_testset_wav.zip`. The n
 
 The gate test marks starts on the clean tracks, applies the same quiet input gain to each pair, and replays the utterance after a 2.5 s pause. The noisy pause uses the background estimated from the paired tracks. The test compares the first 60 ms of speech with the same input processed with the gate bypassed at the same delay.
 
-With the 72 ms adaptive gate in NoiseTrim 1.1.0, 22 of 320 clean starts and 41 of 320 noisy starts lose at least 1 dB. The test allows one extra offset in each group for numerical variation. Most losses are in the opening sound of `p257_003.wav`. Both café backgrounds can open the gate during pauses. The test requires at least 1 dB of pause attenuation for `p257_007.wav`, which measured 1.09 dB, and at least 2 dB for the other café recording.
+A recording passes when all 32 offsets in both versions lose less than 1 dB at the start of speech and the noisy pause meets its attenuation target. The target is 2 dB for the two café recordings and 24 dB for the other noise conditions. At least 5 of the 10 recordings must pass.
+
+With the 72 ms adaptive gate in NoiseTrim 1.1.0, 6 of 10 recordings pass. Across all recordings, 22 of 320 clean starts and 41 of 320 noisy starts lose at least 1 dB. Most losses are in the opening sound of `p257_003.wav`. The café recording `p257_007.wav` has 1.09 dB of pause attenuation.
