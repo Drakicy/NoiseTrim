@@ -46,6 +46,7 @@ const WINDOW_MARGIN: Margin = Margin::symmetric(18, 12);
 const PROCESSING_WIDTH: f32 = 350.0;
 const PARAMETER_LABEL_WIDTH: f32 = 105.0;
 const PARAMETER_VALUE_WIDTH: f32 = 66.0;
+const CONTROL_ROW_HEIGHT: f32 = 28.0;
 const DEVICE_LABEL_WIDTH: f32 = 100.0;
 const MODE_SWITCH_WIDTH: f32 = 152.0;
 const CONTROL_HEADER_HEIGHT: f32 = 46.0;
@@ -791,7 +792,7 @@ impl NoiseTrim {
             ui.label(RichText::new("App settings").size(15.0).strong());
 
             ui.add_space(row_gap);
-            ui.horizontal(|ui| {
+            control_row(ui, |ui| {
                 let label = "Start with the system";
                 ui.label(label);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -813,7 +814,7 @@ impl NoiseTrim {
 
             let updates_supported = self.updates.status != Status::Unsupported;
             ui.add_space(row_gap);
-            ui.horizontal(|ui| {
+            control_row(ui, |ui| {
                 ui.label("Check for updates automatically");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let enabled = self.preferences.automatic_update_checks;
@@ -1030,7 +1031,7 @@ fn mode_switch(ui: &mut Ui, current: Mode, can_route: bool, can_listen: bool) ->
 
 fn gain_control(ui: &mut Ui, label: &str, gain: &mut i32) {
     let title = ui.label(RichText::new(label).size(12.0).color(MUTED));
-    ui.horizontal(|ui| {
+    control_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let height = ui.spacing().interact_size.y;
         let button_size = vec2(30.0, height);
@@ -1171,12 +1172,25 @@ fn parameter_label(ui: &mut Ui, label: &str) -> Response {
     )
 }
 
+fn control_row<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), CONTROL_ROW_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().interact_size.y = CONTROL_ROW_HEIGHT;
+            ui.spacing_mut().button_padding.y = 4.0;
+            contents(ui)
+        },
+    )
+    .inner
+}
+
 fn parameter_track_width(ui: &Ui) -> f32 {
     (ui.available_width() - PARAMETER_VALUE_WIDTH - ui.spacing().item_spacing.x).max(0.0)
 }
 
 fn slider(ui: &mut Ui, label: &str, control: egui::Slider<'_>) -> Response {
-    ui.horizontal(|ui| {
+    control_row(ui, |ui| {
         let name = parameter_label(ui, label);
         let width = parameter_track_width(ui);
         editable(ui, |ui| {
@@ -1191,11 +1205,10 @@ fn slider(ui: &mut Ui, label: &str, control: egui::Slider<'_>) -> Response {
             .labelled_by(name.id)
         })
     })
-    .inner
 }
 
 fn speech_hold(ui: &mut Ui, frames: &mut u32) {
-    ui.horizontal(|ui| {
+    control_row(ui, |ui| {
         let label = parameter_label(ui, "Speech hold")
             .on_hover_text("How long the microphone stays open during a pause in speech.");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1236,7 +1249,7 @@ fn speech_hold(ui: &mut Ui, frames: &mut u32) {
 }
 
 fn speech_confidence(ui: &mut Ui, threshold: &mut f32, probability: Option<f32>) {
-    ui.horizontal(|ui| {
+    control_row(ui, |ui| {
         let label = parameter_label(ui, "Speech threshold");
         let mut percent = (*threshold * 100.0).round() as u32;
         let threshold_range = 20..=85;
