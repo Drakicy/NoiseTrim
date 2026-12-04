@@ -1,9 +1,22 @@
 # Stage quality fixtures
 
-The three recordings used by `tests/stage_quality.rs` are 48 kHz mono 16-bit PCM WAV files.
+The `voicebank/clean/` and `voicebank/noisy/` folders contain matching, unmodified 48 kHz mono 16-bit PCM WAV files from Cassia Valentini-Botinhao's *Noisy speech database for training speech enhancement algorithms and TTS models*, University of Edinburgh Centre for Speech Technology Research, 2017. The speech comes from the CSTR VCTK corpus and the noise from DEMAND. [Dataset](https://doi.org/10.7488/ds/2117) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) · [CSTR VCTK](https://doi.org/10.7488/ds/1994) · [DEMAND](https://doi.org/10.5281/zenodo.1227121)
 
-- `voicebank-p232-010.wav` is the unmodified clean test utterance `p232_010.wav` from Cassia Valentini-Botinhao's *Noisy speech database for training speech enhancement algorithms and TTS models*, University of Edinburgh Centre for Speech Technology Research, 2017. [Dataset](https://doi.org/10.7488/ds/2117) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
-- `box-fan.wav` is the first 4.8 seconds of Ranch9613's *AT&T copper fan small box.ogg*, converted to mono WAV at 48 kHz. [Recording and CC0 dedication](https://commons.wikimedia.org/wiki/File:AT%26T_copper_fan_small_box.ogg)
-- `mechanical-keyboard.wav` is the 1.0–4.2 second excerpt of Raymangold22's *Typing - Model F 122 1984.ogg*, converted to mono WAV at 48 kHz. [Recording and CC0 dedication](https://commons.wikimedia.org/wiki/File:Typing_-_Model_F_122_1984.ogg)
+| Filename | Noise | Listed SNR |
+| --- | --- | ---: |
+| `p232_001.wav` | Bus | 17.5 dB |
+| `p257_003.wav` | Bus | 7.5 dB |
+| `p232_010.wav` | Café | 2.5 dB |
+| `p257_007.wav` | Café | 12.5 dB |
+| `p232_013.wav` | Living room | 7.5 dB |
+| `p257_013.wav` | Living room | 2.5 dB |
+| `p232_019.wav` | Office | 2.5 dB |
+| `p257_015.wav` | Office | 12.5 dB |
+| `p232_021.wav` | Public square | 12.5 dB |
+| `p257_018.wav` | Public square | 17.5 dB |
 
-The voice isolation test scores windows within 0.60–1.11, 1.32–1.79, and 1.84–2.24 seconds of the clean utterance. Both copies of that utterance use the same labels. The fan and keyboard are noise-only regions, with 0.5 seconds at each speech-to-noise transition left for the detector and gate to settle.
+The archive names are `clean_testset_wav.zip` and `noisy_testset_wav.zip`. The noise and SNR labels come from `log_testset.txt` in the published condition log. [Clean archive](https://datashare.ed.ac.uk/bitstreams/dec213d3-bf57-4777-9663-c24bdce92d5e/download) · [Noisy archive](https://datashare.ed.ac.uk/bitstreams/13c1bfbf-14a6-41db-9b41-8f7310f01ad5/download) · [Condition log](https://datashare.ed.ac.uk/bitstreams/11185dc8-9cf1-405b-b858-35bd6a04aedd/download)
+
+The gate test marks starts on the clean tracks, applies the same quiet input gain to each pair, and replays the utterance after a 2.5 s pause. The noisy pause uses the background estimated from the paired tracks. The test compares the first 60 ms of speech with the same input processed with the gate bypassed at the same delay.
+
+At 90 ms of processing delay, 20 of 320 clean starts and 32 of 320 noisy starts lose at least 1 dB. Most of the losses are in the opening sound of `p257_003.wav`. Both café backgrounds also leak into the output during pauses. The test reports results for every recording and checks for regression from this baseline.

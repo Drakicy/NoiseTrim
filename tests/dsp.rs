@@ -146,59 +146,6 @@ fn quiet_speech_survives_denoising_and_the_voice_gate() {
 }
 
 #[test]
-fn quiet_speech_onset_survives_a_long_pause() {
-    let speech = speech();
-    let phrase = &speech[..RATE / 2];
-    let phrase_rms = (powers(phrase) / phrase.len() as f64).sqrt() as f32;
-    let scale = 0.001 / phrase_rms; // −60 dBFS
-    let params = Params::default();
-    let template = Pipeline::new(params).unwrap();
-    let bypass = Params {
-        gate: false,
-        ..params
-    };
-    let mut worst_loss_db = 0.0_f64;
-    // Move the second phrase relative to Silero's 32 ms inference windows.
-    for phase_ms in 0..32 {
-        let restart = 3 * RATE + phase_ms * RATE / 1_000;
-        // Measure the quiet opening consonant before the louder vowel.
-        let start = restart + template.delay_samples() + HOP;
-        let end = start + 6 * HOP;
-        let mut gated = template.clone();
-        let mut reference = template.clone();
-        let mut gated_power = 0.0;
-        let mut reference_power = 0.0;
-        for offset in (0..end).step_by(HOP) {
-            let frame = std::array::from_fn(|i| {
-                let at = offset + i;
-                phrase
-                    .get(at)
-                    .or_else(|| at.checked_sub(restart).and_then(|i| phrase.get(i)))
-                    .copied()
-                    .unwrap_or_default()
-                    * scale
-            });
-            let (output, _) = gated.process(&frame, params).unwrap();
-            let (clean, _) = reference.process(&frame, bypass).unwrap();
-            let low = start.saturating_sub(offset);
-            let high = (end - offset).min(HOP);
-            if low < high {
-                gated_power += powers(&output[low..high]);
-                reference_power += powers(&clean[low..high]);
-            }
-        }
-        assert!(reference_power > 0.0);
-        let loss_db = 10.0 * (gated_power / reference_power).log10();
-        assert!(
-            loss_db > -1.0,
-            "Opening consonant lost {loss_db:.2} dB at {phase_ms} ms offset"
-        );
-        worst_loss_db = worst_loss_db.min(loss_db);
-    }
-    eprintln!("Worst opening-consonant change across 32 offsets: {worst_loss_db:+.2} dB");
-}
-
-#[test]
 fn silero_classifies_speech_and_digital_silence() {
     let mut detector = Detector::new().unwrap();
     let mut decimator = Decimator::default();

@@ -29,10 +29,10 @@ jobs:
         run: |
           cargo +"$RUST_VERSION" fmt --check
           cargo +"$RUST_VERSION" clippy --release --locked --all-targets -- -D warnings
-      - name: Test and build
-        run: |
-          cargo +"$RUST_VERSION" test --release --locked
-          cargo +"$RUST_VERSION" build --release --locked
+      - name: Test with paired audio fixtures
+        run: cargo +"$RUST_VERSION" test --release --locked -- --show-output
+      - name: Build
+        run: cargo +"$RUST_VERSION" build --release --locked
 
   windows:
     runs-on: windows-2022
@@ -43,10 +43,7 @@ jobs:
           persist-credentials: false
       - name: Install Rust for MSVC
         run: rustup toolchain install "${env:RUST_VERSION}-x86_64-pc-windows-msvc" --profile minimal
-      - name: Test and build
-        run: |
-          $toolchain = "${env:RUST_VERSION}-x86_64-pc-windows-msvc"
-          rustup run $toolchain cargo test --release --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          rustup run $toolchain cargo build --release --locked
-          exit $LASTEXITCODE
+      - name: Test with paired audio fixtures
+        run: rustup run "${env:RUST_VERSION}-x86_64-pc-windows-msvc" cargo test --release --locked -- --show-output
+      - name: Build
+        run: rustup run "${env:RUST_VERSION}-x86_64-pc-windows-msvc" cargo build --release --locked

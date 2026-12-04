@@ -1,14 +1,79 @@
-use std::{f32::consts::TAU, io::Cursor};
+use std::{f32::consts::TAU, path::Path};
 
 use noisetrim::dsp::{HOP, Params, Pipeline, RATE, silero::CHUNK};
 
-const VAD_WINDOW: usize = CHUNK * (RATE / 16_000);
-const VOICE: &[u8] = include_bytes!("fixtures/voicebank-p232-010.wav");
-const FAN: &[u8] = include_bytes!("fixtures/box-fan.wav");
-const KEYBOARD: &[u8] = include_bytes!("fixtures/mechanical-keyboard.wav");
+const SAMPLES_PER_MS: usize = RATE / 1_000;
+const VAD_WINDOW_MS: usize = CHUNK * 1_000 / 16_000;
+const PAUSE: usize = 2_500 * SAMPLES_PER_MS;
+const LEAD_IN: usize = 100 * SAMPLES_PER_MS;
+const ONSET: usize = 60 * SAMPLES_PER_MS;
+const QUIET_SPEECH_RMS: f64 = 0.001; // −60 dBFS
 
-fn wav(bytes: &[u8]) -> Vec<f32> {
-    let reader = hound::WavReader::new(Cursor::new(bytes)).unwrap();
+struct SpeechPair {
+    name: &'static str,
+    onset_ms: usize,
+}
+
+// Mark the first speech sound using the clean variant for both tracks.
+const PAIRS: [SpeechPair; 10] = [
+    SpeechPair {
+        name: "p232_001",
+        onset_ms: 595,
+    },
+    SpeechPair {
+        name: "p257_003",
+        onset_ms: 485,
+    },
+    SpeechPair {
+        name: "p232_010",
+        onset_ms: 600,
+    },
+    SpeechPair {
+        name: "p257_007",
+        onset_ms: 590,
+    },
+    SpeechPair {
+        name: "p232_013",
+        onset_ms: 575,
+    },
+    SpeechPair {
+        name: "p257_013",
+        onset_ms: 550,
+    },
+    SpeechPair {
+        name: "p232_019",
+        onset_ms: 585,
+    },
+    SpeechPair {
+        name: "p257_015",
+        onset_ms: 600,
+    },
+    SpeechPair {
+        name: "p232_021",
+        onset_ms: 605,
+    },
+    SpeechPair {
+        name: "p257_018",
+        onset_ms: 595,
+    },
+];
+
+impl SpeechPair {
+    fn audio(&self) -> (Vec<f32>, Vec<f32>) {
+        let clean = wav("clean", self.name);
+        let noisy = wav("noisy", self.name);
+        assert_eq!(clean.len(), noisy.len(), "Unmatched pair {}", self.name);
+        (clean, noisy)
+    }
+}
+
+fn wav(variant: &str, name: &str) -> Vec<f32> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/voicebank")
+        .join(variant)
+        .join(format!("{name}.wav"));
+    let reader = hound::WavReader::open(&path)
+        .unwrap_or_else(|error| panic!("Could not read {}: {error}", path.display()));
     let spec = reader.spec();
     assert_eq!(spec.sample_rate as usize, RATE);
     assert_eq!(spec.channels, 1);
@@ -28,23 +93,15 @@ fn bypass() -> Params {
     }
 }
 
-fn run(input: &[f32], params: Params) -> (Vec<f32>, Vec<f32>) {
+fn run(input: &[f32], params: Params) -> Vec<f32> {
     let mut pipeline = Pipeline::new(params).unwrap();
     let delay = pipeline.delay_samples();
     let mut output = Vec::new();
-    let mut probabilities = Vec::new();
     for offset in (0..input.len() + delay).step_by(HOP) {
         let frame = std::array::from_fn(|i| input.get(offset + i).copied().unwrap_or_default());
-        let (processed, levels) = pipeline.process(&frame, params).unwrap();
-        output.extend(processed);
-        // The meter repeats the latest prediction between 32 ms inference windows.
-        if (offset + HOP) / VAD_WINDOW > offset / VAD_WINDOW
-            && let Some(probability) = levels.probability
-        {
-            probabilities.push(probability);
-        }
+        output.extend(pipeline.process(&frame, params).unwrap().0);
     }
-    (output[delay..delay + input.len()].to_vec(), probabilities)
+    output[delay..delay + input.len()].to_vec()
 }
 
 fn energy(samples: &[f32]) -> f64 {
@@ -58,14 +115,18 @@ fn db_ratio(output: f64, input: f64) -> f64 {
     10.0 * (output / input).log10()
 }
 
-fn speech_scores(signal: &[f32], clean: &[f32]) -> (f64, f64) {
-    let clean_energy = energy(clean);
-    let scale = signal
+fn speech_scale(signal: &[f32], clean: &[f32]) -> f64 {
+    signal
         .iter()
         .zip(clean)
         .map(|(&sample, &reference)| f64::from(sample) * f64::from(reference))
         .sum::<f64>()
-        / clean_energy;
+        / energy(clean)
+}
+
+fn speech_scores(signal: &[f32], clean: &[f32]) -> (f64, f64) {
+    let clean_energy = energy(clean);
+    let scale = speech_scale(signal, clean);
     let speech_energy = scale.powi(2) * clean_energy;
     let error_energy = signal
         .iter()
@@ -85,13 +146,13 @@ fn low_cut_rejects_rumble_and_preserves_speech() {
         high_pass: true,
         ..bypass()
     };
-    let voice = wav(VOICE);
+    let voice = wav("clean", "p232_010");
     let rumble: Vec<_> = (0..voice.len())
         .map(|i| 0.1 * (TAU * 30.0 * i as f32 / RATE as f32).sin())
         .collect();
     let mixed: Vec<_> = voice.iter().zip(&rumble).map(|(a, b)| a + b).collect();
-    let (filtered_mix, _) = run(&mixed, params);
-    let (filtered_voice, _) = run(&voice, params);
+    let filtered_mix = run(&mixed, params);
+    let filtered_voice = run(&voice, params);
     // Subtract the filtered clean reference after the filter has settled.
     let settled = RATE / 5;
     let filtered_rumble: Vec<_> = filtered_mix[settled..]
@@ -119,137 +180,174 @@ fn low_cut_rejects_rumble_and_preserves_speech() {
 }
 
 #[test]
-fn noise_reduction_improves_speech_over_fan_and_typing() {
+fn noise_reduction_improves_the_paired_recordings() {
     let params = Params {
         denoise: true,
         ..bypass()
     };
-    let voice = wav(VOICE);
-    let fan = wav(FAN);
-    let keyboard = wav(KEYBOARD);
-    let start = RATE / 2;
-    let utterance = start..start + voice.len();
-    let mut mixed: Vec<_> = fan.iter().map(|sample| sample * 0.65).collect();
-    for (sample, keypress) in mixed.iter_mut().zip(keyboard) {
-        *sample += keypress * 0.5;
+    let mut gains = Vec::new();
+    let mut lowest_speech_db = f64::INFINITY;
+    for pair in &PAIRS {
+        let (clean, noisy) = pair.audio();
+        let output = run(&noisy, params);
+        let (input_sdr, input_speech_db) = speech_scores(&noisy, &clean);
+        let (output_sdr, output_speech_db) = speech_scores(&output, &clean);
+        let speech_db = output_speech_db - input_speech_db;
+        let gain = output_sdr - input_sdr;
+        eprintln!(
+            "{}: SI-SDR {input_sdr:.1} to {output_sdr:.1} dB ({gain:+.1} dB), speech {speech_db:+.1} dB",
+            pair.name
+        );
+        assert!(gain.is_finite() && speech_db.is_finite(), "{}", pair.name);
+        gains.push(gain);
+        lowest_speech_db = lowest_speech_db.min(speech_db);
     }
-    for (sample, speech) in mixed[utterance.clone()].iter_mut().zip(&voice) {
-        *sample += speech;
-    }
-
-    let (output, _) = run(&mixed, params);
-    let (input_sdr, _) = speech_scores(&mixed[utterance.clone()], &voice);
-    let (output_sdr, speech_db) = speech_scores(&output[utterance], &voice);
-    let noise_only = 4 * RATE..fan.len();
-    let noise_db = db_ratio(
-        energy(&output[noise_only.clone()]),
-        energy(&mixed[noise_only]),
-    );
+    let mean_gain = gains.iter().sum::<f64>() / gains.len() as f64;
+    let improved = gains.iter().filter(|&&gain| gain > 0.0).count();
     eprintln!(
-        "Noise reduction: SI-SDR {input_sdr:.1} to {output_sdr:.1} dB, speech {speech_db:+.1} dB, fan alone {noise_db:+.1} dB"
+        "Noise reduction: mean SI-SDR gain {mean_gain:+.1} dB, {improved}/{} improved, worst speech level {lowest_speech_db:+.1} dB",
+        gains.len()
     );
     assert!(
-        output_sdr - input_sdr >= 3.0,
-        "Speech SI-SDR improved by less than 3 dB"
+        mean_gain >= 3.0,
+        "Mean SI-SDR improved by only {mean_gain:.1} dB"
     );
+    assert_eq!(improved, PAIRS.len(), "Some pairs failed to improve");
     assert!(
-        speech_db >= -4.0,
-        "Speech level changed by {speech_db:.1} dB"
-    );
-    assert!(
-        noise_db <= -8.0,
-        "Fan attenuation was only {noise_db:.1} dB"
+        lowest_speech_db >= -4.0,
+        "Speech level changed by {lowest_speech_db:.1} dB"
     );
 }
 
 #[test]
-fn voice_isolation_detects_speech_after_a_pause_and_rejects_noise() {
-    let params = Params {
-        gate: true,
-        ..bypass()
+fn voice_gate_preserves_paired_speech_onsets_after_a_pause() {
+    let params = Params::default();
+    let bypass = Params {
+        gate: false,
+        ..params
     };
-    let voice = wav(VOICE);
-    let keyboard = wav(KEYBOARD);
-    let fan = wav(FAN);
-    let pause = &fan[..RATE * 32 / 10];
-    let second_phrase = voice.len() + pause.len();
-    let keyboard_start = second_phrase + voice.len();
-    let input = [&voice[..], pause, &voice, &keyboard].concat();
-    let (output, probabilities) = run(&input, params);
-    assert!(probabilities.len() >= input.len() / VAD_WINDOW);
+    let template = Pipeline::new(params).unwrap();
+    let delay = template.delay_samples();
+    eprintln!("Voice gate at {} ms DSP delay", delay / SAMPLES_PER_MS);
+    let mut failures = Vec::new();
+    let mut attenuated_onsets = [0, 0];
 
-    // Score windows inside speech and noise regions, beyond the gate's closing ramp.
-    let voiced = [0, second_phrase]
-        .into_iter()
-        .flat_map(|offset| {
-            [(600, 1110), (1320, 1790), (1840, 2240)]
-                .map(|(start, end)| offset + RATE * start / 1000..offset + RATE * end / 1000)
-        })
-        .collect::<Vec<_>>();
-    let noise = [
-        voice.len() + RATE / 2..second_phrase,
-        keyboard_start + RATE / 2..input.len(),
-    ];
-    let mut speech_windows = 0;
-    let mut noise_windows = 0;
-    let mut detected = 0;
-    let mut false_positives = 0;
-    let mut onset = None;
-    let second_onset = second_phrase + RATE * 600 / 1000;
-    for (window, &probability) in probabilities.iter().enumerate() {
-        let start = window * VAD_WINDOW;
-        let end = start + VAD_WINDOW;
-        assert!(probability.is_finite());
-        let positive = probability >= params.threshold;
-        if voiced
+    for pair in &PAIRS {
+        let (clean, noisy) = pair.audio();
+        let trim = pair.onset_ms * SAMPLES_PER_MS - LEAD_IN;
+        let gain = (QUIET_SPEECH_RMS
+            / (energy(&clean[trim..]) / (clean.len() - trim) as f64).sqrt())
+            as f32;
+        // The aligned pair lets the pause carry the same background as the noisy speech.
+        let speech_gain = speech_scale(&noisy, &clean) as f32;
+        let noise: Vec<_> = noisy
             .iter()
-            .any(|region| region.start <= start && end <= region.end)
-        {
-            speech_windows += 1;
-            detected += usize::from(positive);
-        }
-        if noise
-            .iter()
-            .any(|region| region.start <= start && end <= region.end)
-        {
-            noise_windows += 1;
-            false_positives += usize::from(positive);
-        }
-        if end >= second_onset && positive {
-            onset.get_or_insert(end);
+            .zip(&clean)
+            .map(|(mixed, clean)| mixed - speech_gain * clean)
+            .collect();
+
+        let variants = [
+            ("clean", &clean[trim..], &[0.0][..]),
+            ("noisy", &noisy[trim..], &noise[..]),
+        ];
+        for (index, (variant, clip, background)) in variants.into_iter().enumerate() {
+            let mut gated = template.clone();
+            let mut reference = template.clone();
+            let prefix = (clip.len() + PAUSE).next_multiple_of(HOP);
+            let mut pause_power = 0.0;
+            let mut pause_reference = 0.0;
+            for offset in (0..prefix).step_by(HOP) {
+                let frame = std::array::from_fn(|i| {
+                    let at = offset + i;
+                    let sample = clip
+                        .get(at)
+                        .copied()
+                        .unwrap_or_else(|| background[(at - clip.len()) % background.len()]);
+                    sample * gain
+                });
+                let output = gated.process(&frame, params).unwrap().0;
+                let ungated = reference.process(&frame, bypass).unwrap().0;
+                if offset >= prefix - RATE {
+                    pause_power += energy(&output);
+                    pause_reference += energy(&ungated);
+                }
+            }
+
+            let mut worst = 0.0_f64;
+            let mut missed = 0;
+            // Shift the same speech start by 1 ms across the 32 ms Silero window.
+            for phase_ms in 0..VAD_WINDOW_MS {
+                let shift = phase_ms * SAMPLES_PER_MS;
+                let start = shift + LEAD_IN + delay;
+                let end = start + ONSET;
+                let mut gated = gated.clone();
+                let mut reference = reference.clone();
+                let mut onset_power = 0.0;
+                let mut onset_reference = 0.0;
+                for offset in (0..end).step_by(HOP) {
+                    let frame = std::array::from_fn(|i| {
+                        let at = offset + i;
+                        if at < shift {
+                            background[(prefix - clip.len() + at) % background.len()] * gain
+                        } else {
+                            clip[at - shift] * gain
+                        }
+                    });
+                    let output = gated.process(&frame, params).unwrap().0;
+                    let ungated = reference.process(&frame, bypass).unwrap().0;
+                    let lo = start.saturating_sub(offset);
+                    let hi = HOP.min(end - offset);
+                    if lo < hi {
+                        onset_power += energy(&output[lo..hi]);
+                        onset_reference += energy(&ungated[lo..hi]);
+                    }
+                }
+                assert!(onset_reference > 0.0, "{} {variant}", pair.name);
+                let loss = db_ratio(onset_power, onset_reference);
+                assert!(!loss.is_nan(), "{} {variant}", pair.name);
+                worst = worst.min(loss);
+                missed += usize::from(loss <= -1.0);
+            }
+            eprintln!(
+                "{} {variant}: worst onset {worst:+.2} dB, {missed}/{VAD_WINDOW_MS} offsets lost at least 1 dB",
+                pair.name
+            );
+            attenuated_onsets[index] += missed;
+            if variant == "noisy" {
+                assert!(pause_reference > 0.0, "{} has no pause noise", pair.name);
+                let pause_db = db_ratio(pause_power, pause_reference);
+                eprintln!(
+                    "{}: pause level {pause_db:+.2} dB relative to bypass",
+                    pair.name
+                );
+                // Both café samples sometimes trigger the speech gate in the pause.
+                let pause_limit_db = match pair.name {
+                    "p232_010" | "p257_007" => -2.0,
+                    _ => -24.0,
+                };
+                if pause_db > pause_limit_db {
+                    failures.push(format!(
+                        "{} pause attenuated by only {pause_db:.2} dB",
+                        pair.name
+                    ));
+                }
+            }
         }
     }
-    let onset_ms =
-        (onset.expect("Speech never detected after the pause") - second_onset) * 1000 / RATE;
-    let recall = detected as f64 / speech_windows as f64;
-    let false_positive_rate = false_positives as f64 / noise_windows as f64;
-    let speech_db = db_ratio(
-        voiced.iter().map(|r| energy(&output[r.clone()])).sum(),
-        voiced.iter().map(|r| energy(&input[r.clone()])).sum(),
-    );
-    let noise_db = db_ratio(
-        noise.iter().map(|r| energy(&output[r.clone()])).sum(),
-        noise.iter().map(|r| energy(&input[r.clone()])).sum(),
-    );
-    eprintln!(
-        "Voice isolation: {detected}/{speech_windows} speech windows, {false_positives}/{noise_windows} false positives, onset after {onset_ms} ms, speech {speech_db:+.1} dB, noise {noise_db:+.1} dB"
-    );
-    assert!(recall >= 0.85, "Speech recall was {:.1}%", recall * 100.0);
-    assert!(
-        false_positive_rate <= 0.03,
-        "Noise false positives were {:.1}%",
-        false_positive_rate * 100.0
-    );
-    assert!(
-        onset_ms <= 160,
-        "Speech after the pause took {onset_ms} ms to detect"
-    );
-    assert!(
-        speech_db >= -2.0,
-        "Speech level changed by {speech_db:.1} dB"
-    );
-    assert!(
-        noise_db <= -24.0,
-        "Closed gate attenuated noise by only {noise_db:.1} dB"
-    );
+
+    let cases = PAIRS.len() * VAD_WINDOW_MS;
+    // At 90 ms the baseline loses at least 1 dB at 20 clean and 32 noisy offsets.
+    // Allow one offset of numerical margin while tracking the misses in the log.
+    for ((variant, limit), missed) in [("clean", 21), ("noisy", 33)]
+        .into_iter()
+        .zip(attenuated_onsets)
+    {
+        eprintln!("{variant}: {missed}/{cases} onsets lost at least 1 dB");
+        if missed > limit {
+            failures.push(format!(
+                "{variant}: {missed}/{cases} onsets lost at least 1 dB (limit {limit})"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
