@@ -195,7 +195,7 @@ fn silero_decimator_preserves_voice_and_rejects_high_frequencies() {
 fn voice_gate_opens_on_one_frame_holds_and_fades() {
     let frame_samples = RATE * 32 / 1_000;
     let attack_samples = RATE * 8 / 1_000;
-    let release_samples = RATE * 32 / 1_000;
+    let release_samples = RATE * 64 / 1_000;
     let threshold = 0.6;
     let close_frames = Params::default().close_frames;
     assert_eq!(close_frames, 4);
