@@ -1,7 +1,7 @@
 use std::{f32::consts::TAU, io::Cursor, time::Instant};
 
 use noisetrim::dsp::{
-    DELAY_SAMPLES, Frame, HOP, Params, Pipeline, RATE,
+    DELAY_SAMPLES, Frame, HOP, NoiseReductionMode, Params, Pipeline, RATE,
     butterworth::HighPass,
     rms,
     silero::{CHUNK, Decimator, Detector, Gate},
@@ -286,7 +286,22 @@ fn chain_bypass_is_aligned_and_live_switches_skip_inference() {
     })
     .unwrap();
     let mut without_gate = Pipeline::new(bypass).unwrap();
-    for (pipeline, expected_ms) in [(&mut with_gate, 72), (&mut without_gate, 50)] {
+    let performance = Params {
+        noise_mode: NoiseReductionMode::Performance,
+        ..bypass
+    };
+    let mut performance_without_gate = Pipeline::new(performance).unwrap();
+    let mut performance_with_gate = Pipeline::new(Params {
+        gate: true,
+        ..performance
+    })
+    .unwrap();
+    for (pipeline, expected_ms) in [
+        (&mut with_gate, 72),
+        (&mut without_gate, 50),
+        (&mut performance_with_gate, 72),
+        (&mut performance_without_gate, 30),
+    ] {
         let delay = RATE * expected_ms / 1_000;
         assert_eq!(pipeline.delay_samples(), delay);
         let mut input = Vec::new();

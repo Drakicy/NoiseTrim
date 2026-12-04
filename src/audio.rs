@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use playback_queue::PlaybackQueue;
 
 use crate::{
-    dsp::{FLOOR_DB, Frame, HOP, Levels, Params, Pipeline, RATE, db_from_power},
+    dsp::{
+        FLOOR_DB, Frame, HOP, Levels, NoiseReductionMode, Params, Pipeline, RATE, db_from_power,
+    },
     resample::{Converter, Drift},
 };
 
@@ -271,7 +273,8 @@ impl Controls {
         self.flags.store(
             u32::from(params.high_pass)
                 | (u32::from(params.denoise) << 1)
-                | (u32::from(params.gate) << 2),
+                | (u32::from(params.gate) << 2)
+                | (u32::from(params.noise_mode == NoiseReductionMode::Performance) << 3),
             Relaxed,
         );
         self.cutoff.store(params.cutoff.to_bits(), Relaxed);
@@ -287,6 +290,11 @@ impl Controls {
             input_gain_db: self.input_gain_db.load(Relaxed),
             high_pass: flags & 1 != 0,
             denoise: flags & 2 != 0,
+            noise_mode: if flags & 8 == 0 {
+                NoiseReductionMode::Quality
+            } else {
+                NoiseReductionMode::Performance
+            },
             gate: flags & 4 != 0,
             cutoff: f32::from_bits(self.cutoff.load(Relaxed)),
             attenuation: self.attenuation.load(Relaxed),
@@ -596,7 +604,7 @@ impl Worker {
         listener: Option<&Listener>,
     ) -> Result<()> {
         // Keep a clean initial state for each period of capture.
-        let template = Pipeline::new(self.controls.load())?;
+        let mut template = Pipeline::new(self.controls.load())?;
         let listener_signal = ListenerSignal::new();
         let mut retry_delay = FIRST_RETRY;
         while !self.stop.load(Relaxed) {
@@ -605,7 +613,7 @@ impl Worker {
                     self.run_route(
                         input,
                         &mut routing,
-                        &template,
+                        &mut template,
                         &listener_signal,
                         &mut retry_delay,
                     )
@@ -622,7 +630,7 @@ impl Worker {
         &mut self,
         input: &str,
         routing: &mut Routing,
-        template: &Pipeline,
+        template: &mut Pipeline,
         listener_signal: &ListenerSignal,
         retry_delay: &mut Duration,
     ) -> Result<()> {
@@ -630,13 +638,21 @@ impl Worker {
         let mut check_at = Instant::now();
 
         while !self.stop.load(Relaxed) {
+            let params = self.controls.load();
+            if template.noise_mode() != params.noise_mode {
+                active = None;
+                self.meters.output.store(FLOOR_DB.to_bits(), Relaxed);
+                self.set_state(State::Starting);
+                *template = Pipeline::new(params)?;
+                check_at = Instant::now();
+            }
             let now = Instant::now();
             if listener_signal.take() || now >= check_at {
                 let (demand, interval) = routing.demand()?;
                 let next_state = if demand {
                     if active.is_none() {
                         routing.check_endpoint()?;
-                        match self.open_streams(input, routing, template) {
+                        match self.open_streams(input, routing, template, params.gate) {
                             Ok(streams) => active = Some(streams),
                             Err(error) => {
                                 self.wait_to_reconnect(error, retry_delay)?;
@@ -658,7 +674,6 @@ impl Worker {
             }
 
             if let Some(streams) = &mut active {
-                let params = self.controls.load();
                 if streams.capture.pipeline.needs_gate_buffer(params.gate) {
                     // Reopen the streams to prime lookahead before applying the gate.
                     active = None;
@@ -697,7 +712,13 @@ impl Worker {
         Ok(())
     }
 
-    fn open_streams(&self, input: &str, routing: &Routing, template: &Pipeline) -> Result<Streams> {
+    fn open_streams(
+        &self,
+        input: &str,
+        routing: &Routing,
+        template: &Pipeline,
+        gate_enabled: bool,
+    ) -> Result<Streams> {
         let input = device(input, true).context("Find the selected microphone")?;
         let destination = routing.destination()?;
         #[cfg(target_os = "linux")]
@@ -705,7 +726,7 @@ impl Worker {
         let output = Output::open(destination, self.meters.clone())?;
         let capture = Active::new(
             input,
-            template.for_capture(self.controls.load().gate),
+            template.for_capture(gate_enabled),
             self.meters.clone(),
         )?;
         Ok(Streams {

@@ -1,6 +1,6 @@
 use std::{f32::consts::TAU, path::Path};
 
-use noisetrim::dsp::{HOP, Params, Pipeline, RATE};
+use noisetrim::dsp::{HOP, NoiseReductionMode, Params, Pipeline, RATE};
 
 const SAMPLES_PER_MS: usize = RATE / 1_000;
 const PAUSE: usize = 2_500 * SAMPLES_PER_MS;
@@ -179,33 +179,36 @@ fn low_cut_rejects_rumble_and_preserves_speech() {
 
 #[test]
 fn noise_reduction_improves_the_paired_recordings() {
-    let params = Params {
-        denoise: true,
-        ..bypass()
-    };
-    let mut improved = 0;
-    for pair in &PAIRS {
-        let (clean, noisy) = pair.audio();
-        let output = run(&noisy, params);
-        let (input_sdr, input_speech_db) = speech_scores(&noisy, &clean);
-        let (output_sdr, output_speech_db) = speech_scores(&output, &clean);
-        let speech_db = output_speech_db - input_speech_db;
-        let gain = output_sdr - input_sdr;
+    for noise_mode in [NoiseReductionMode::Performance, NoiseReductionMode::Quality] {
+        let params = Params {
+            denoise: true,
+            noise_mode,
+            ..bypass()
+        };
+        let mut improved = 0;
+        for pair in &PAIRS {
+            let (clean, noisy) = pair.audio();
+            let output = run(&noisy, params);
+            let (input_sdr, input_speech_db) = speech_scores(&noisy, &clean);
+            let (output_sdr, output_speech_db) = speech_scores(&output, &clean);
+            let speech_db = output_speech_db - input_speech_db;
+            let gain = output_sdr - input_sdr;
+            eprintln!(
+                "{noise_mode:?} {}: SI-SDR {input_sdr:.1} to {output_sdr:.1} dB ({gain:+.1} dB), speech {speech_db:+.1} dB",
+                pair.name
+            );
+            improved += usize::from(output_sdr > input_sdr && speech_db.is_finite());
+        }
         eprintln!(
-            "{}: SI-SDR {input_sdr:.1} to {output_sdr:.1} dB ({gain:+.1} dB), speech {speech_db:+.1} dB",
-            pair.name
+            "{noise_mode:?} improved {improved}/{} recordings",
+            PAIRS.len()
         );
-        improved += usize::from(output_sdr > input_sdr && speech_db.is_finite());
+        assert!(
+            improved >= MIN_PASSING_PAIRS,
+            "{noise_mode:?} improved only {improved}/{} recordings",
+            PAIRS.len()
+        );
     }
-    eprintln!(
-        "Noise reduction improved {improved}/{} recordings",
-        PAIRS.len()
-    );
-    assert!(
-        improved >= MIN_PASSING_PAIRS,
-        "Noise reduction improved only {improved}/{} recordings",
-        PAIRS.len()
-    );
 }
 
 #[test]

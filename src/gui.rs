@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use noisetrim::{
     audio::{Devices, Dropouts, Endpoint, Route, Session, State},
     dsp::{
-        FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_GAIN_DB, MIN_GAIN_DB, Params,
+        FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_GAIN_DB, MIN_GAIN_DB, NoiseReductionMode,
+        Params,
         silero::{FRAME_MS, MAX_CLOSE_FRAMES, MIN_CLOSE_FRAMES},
     },
 };
@@ -48,6 +49,7 @@ const PARAMETER_VALUE_WIDTH: f32 = 66.0;
 const DEVICE_LABEL_WIDTH: f32 = 100.0;
 const MODE_SWITCH_WIDTH: f32 = 152.0;
 const CONTROL_HEADER_HEIGHT: f32 = 46.0;
+const STAGE_HEADER_HEIGHT: f32 = 28.0;
 const HISTORY: usize = 120;
 const DISPLAY_FLOOR_DBFS: f32 = -60.0;
 const DBFS_TICKS: [(f32, &str); 5] = [
@@ -704,11 +706,10 @@ impl NoiseTrim {
         let params = &mut self.preferences.params;
         stage(
             ui,
-            "Low-cut filter",
-            &mut params.high_pass,
             &self.history,
             0,
             false,
+            |ui| stage_header(ui, "Low-cut filter", &mut params.high_pass, None),
             |ui| {
                 slider(
                     ui,
@@ -721,11 +722,17 @@ impl NoiseTrim {
         );
         stage(
             ui,
-            "Noise reduction",
-            &mut params.denoise,
             &self.history,
             1,
             false,
+            |ui| {
+                stage_header(
+                    ui,
+                    "Noise reduction",
+                    &mut params.denoise,
+                    Some(&mut params.noise_mode),
+                );
+            },
             |ui| {
                 slider(
                     ui,
@@ -741,11 +748,10 @@ impl NoiseTrim {
         let probability = self.history.back().and_then(|levels| levels.probability);
         stage(
             ui,
-            "Voice isolation",
-            &mut params.gate,
             &self.history,
             2,
             true,
+            |ui| stage_header(ui, "Voice isolation", &mut params.gate, None),
             |ui| {
                 speech_confidence(ui, &mut params.threshold, probability);
                 speech_hold(ui, &mut params.close_frames);
@@ -1299,7 +1305,7 @@ fn on_off(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     let response = ui.add(
         Button::selectable(enabled, RichText::new(text).color(color))
             .frame_when_inactive(true)
-            .min_size(vec2(43.0, 23.0))
+            .min_size(vec2(43.0, ui.spacing().interact_size.y))
             .corner_radius(12),
     );
     response.widget_info(|| {
@@ -1308,27 +1314,67 @@ fn on_off(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     response
 }
 
-fn stage(
+fn stage_header(
     ui: &mut Ui,
     title: &str,
     enabled: &mut bool,
+    noise_mode: Option<&mut NoiseReductionMode>,
+) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), STAGE_HEADER_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(RichText::new(title).size(15.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().interact_size.y = STAGE_HEADER_HEIGHT;
+                ui.spacing_mut().button_padding.y = 4.0;
+                if on_off(ui, title, *enabled).clicked() {
+                    *enabled = !*enabled;
+                }
+                if let Some(mode) = noise_mode {
+                    let selected = match mode {
+                        NoiseReductionMode::Performance => "Performance",
+                        NoiseReductionMode::Quality => "Quality",
+                    };
+                    let response = egui::ComboBox::from_id_salt("noise-mode")
+                        .width(120.0)
+                        .truncate()
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                mode,
+                                NoiseReductionMode::Performance,
+                                "Performance",
+                            );
+                            ui.selectable_value(mode, NoiseReductionMode::Quality, "Quality");
+                        })
+                        .response;
+                    response.widget_info(|| {
+                        WidgetInfo::labeled(
+                            WidgetType::ComboBox,
+                            ui.is_enabled(),
+                            "Noise reduction mode",
+                        )
+                    });
+                }
+            });
+        },
+    );
+}
+
+fn stage(
+    ui: &mut Ui,
     history: &VecDeque<Levels>,
     index: usize,
     fill_column: bool,
+    header: impl FnOnce(&mut Ui),
     controls: impl FnOnce(&mut Ui),
 ) {
     card().show(ui, |ui| {
         if fill_column {
             ui.set_min_height(ui.available_height());
         }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(15.0).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if on_off(ui, title, *enabled).clicked() {
-                    *enabled = !*enabled;
-                }
-            });
-        });
+        header(ui);
         graph(ui, history, index);
         controls(ui);
     });
@@ -1425,6 +1471,7 @@ mod tests {
         ));
         let mut old: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
         assert_eq!(old.params.input_gain_db, 0);
+        assert_eq!(old.params.noise_mode, NoiseReductionMode::Quality);
         assert_eq!(old.params.output_gain_db, -5);
         assert_eq!(old.params.attenuation, 19);
         assert!(!old.params.gate && !old.automatic_update_checks);
@@ -1435,11 +1482,13 @@ mod tests {
         );
 
         old.params.input_gain_db = -3;
+        old.params.noise_mode = NoiseReductionMode::Performance;
         old.params.output_gain_db = 150;
         old.virtual_mic_listener = true;
         eframe::set_value(&mut storage, SETTINGS_KEY, &old);
         let current: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
         assert_eq!(current.params.input_gain_db, -3);
+        assert_eq!(current.params.noise_mode, NoiseReductionMode::Performance);
         assert_eq!(current.params.attenuation, 19);
         assert!(current.virtual_mic_listener);
         let capped = Params {

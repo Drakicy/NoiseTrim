@@ -28,14 +28,14 @@ If a selected audio device disconnects, NoiseTrim retries the same device in the
 | Control | What it does |
 | --- | --- |
 | **Low-cut filter** | Reduces low-frequency rumble with an adjustable cutoff. |
-| **Noise reduction** | Reduces background noise at the selected strength. |
+| **Noise reduction** | Reduces background noise at the selected strength. Choose **Performance** or **Quality**. |
 | **Voice isolation** | Gates the output based on speech detection. Adjust the speech threshold and speech hold to suit your microphone. |
 
 Switch each stage on or off independently. The graphs show input and output levels over time, and the output meter shows the level sent to the selected device. **Input gain** and **Output gain** adjust levels before and after processing in whole-decibel steps.
 
 ## Signal processing
 
-NoiseTrim converts microphone input to mono at 48 kHz and processes it in 10 ms blocks. The low-cut signal feeds two paths. DPDFNet-2 cleans the audio, and Silero detects speech to control the gate on the cleaned output.
+NoiseTrim converts microphone input to mono at 48 kHz and processes it in 10 ms blocks. The low-cut signal feeds the denoiser and Silero, which detects speech to control the gate on the cleaned output.
 
 ```mermaid
 ---
@@ -47,7 +47,7 @@ config:
 flowchart TD
     Mic(["Microphone"]) --> In["Input gain"]
     In --> Low["Low-cut filter"]
-    Low --> DF["Noise reduction<br/>DPDFNet-2"]
+    Low --> DF["Noise reduction"]
     Low --> VAD["Speech detection<br/>Silero VAD"]
     DF --> Gate["Voice isolation"]
     VAD -. Speech score .-> Gate
@@ -57,12 +57,12 @@ flowchart TD
 
 1. **Input gain** adjusts the signal before filtering. The range is −24 to +24 dB in 1 dB steps, with 0 dB by default.
 2. **Low-cut filter** applies a second-order Butterworth high-pass filter with a 12 dB/octave roll-off. The default cutoff is 80 Hz and can be set from 40 to 200 Hz.
-3. **Noise reduction** runs DPDFNet-2 at 48 kHz. A peak-limited boost brings quiet input toward −30 dBFS RMS, and NoiseTrim reverses the boost after the denoiser's 50 ms delay. **Strength** sets the attenuation limit. At 0 dB, the signal bypasses enhancement. At the 100 dB default, the model runs at full strength. Intermediate values mix in a delay-aligned copy of the input. [DPDFNet on GitHub](https://github.com/ceva-ip/DPDFNet)
+3. **Noise reduction** uses DeepFilterNet 3 in **Performance** mode and DPDFNet-2 in **Quality** mode, which is the default. Both process 48 kHz audio. A peak-limited boost brings quiet input toward −30 dBFS RMS, and NoiseTrim reverses that boost after the denoiser's delay. **Strength** sets the attenuation limit. At 0 dB, the signal bypasses enhancement. At the 100 dB default, the selected model runs at full strength. Intermediate values mix in a delay-aligned copy of the input. [DeepFilterNet on GitHub](https://github.com/Rikorose/DeepFilterNet) · [DPDFNet on GitHub](https://github.com/ceva-ip/DPDFNet)
 4. **Speech detection** takes the low-cut signal before denoising. A 63-tap low-pass filter converts this branch from 48 to 16 kHz, and a peak-limited boost brings quiet detector input toward −32 dBFS RMS. Silero VAD v6.3 estimates speech probability every 32 ms from 512 new samples, 64 samples of preceding audio, and its recurrent state. The detector's boost only applies to this branch. [Silero VAD on GitHub](https://github.com/snakers4/silero-vad/releases/tag/v6.3)
 5. **Voice isolation gate** opens after one 32 ms frame at or above the speech threshold. The opening threshold defaults to 60%, which puts the closing threshold 15 percentage points lower at 45%. The previous frame's speech score sets when the 8 ms fade-in starts. The wait after confirmation is `32 ms × [1 − clamp((previous score − closing threshold) / 0.15, 0, 1)]`. A score at the closing threshold brings the first qualifying frame in at full gain. Higher scores bring more of the preceding frame in. **Speech hold** sets how many consecutive frames below the closing threshold confirm a pause. It defaults to 128 ms and adjusts from 32 to 512 ms in 32 ms steps. The gate fades out over 64 ms once buffered speech plays and the hold expires.
 6. **Output gain** adjusts the gated signal from −24 to +24 dB in 1 dB steps, with 0 dB by default. Output samples are limited to full scale and resampled to the playback device's rate as needed.
 
-The chain adds 72 ms of processing delay when capture starts with **Voice isolation** on. This gives Silero one current frame, one preceding frame, and 8 ms for the fade-in. Silero runs in parallel with DPDFNet-2, so the cleaned path adds 22 ms of buffering after the denoiser's 50 ms delay. Capture starting with **Voice isolation** off uses 50 ms. Turning it off during capture keeps the delay steady until the next stream starts. Turning it on from a 50 ms stream briefly restarts capture and playback to prepare the buffer. Audio devices and playback buffering can add latency.
+The chain adds 72 ms of processing delay when capture starts with **Voice isolation** on. This gives Silero one current frame, one preceding frame, and 8 ms for the fade-in. Silero runs in parallel with the denoiser, so its buffer includes the denoiser's delay. Capture starting with **Voice isolation** off uses 30 ms in Performance mode and 50 ms in Quality mode. Turning Voice isolation off during capture keeps the delay steady until the next stream starts. Turning it on from a shorter stream prepares a new buffer. Switching the noise-reduction mode reloads the audio streams. Audio devices and playback buffering can add latency.
 
 The playback queue starts with a target of at least 25 ms and can settle to 20 ms with small, stable playback callbacks. NoiseTrim increases the target for larger callbacks and underruns, then lowers it gradually as playback stabilizes.
 
