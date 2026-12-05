@@ -8,19 +8,65 @@ use tract_onnx::prelude::*;
 
 use super::{Frame, HOP, RATE, tracked_input_gain};
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+))]
+mod native;
+
 // The exported graph delays four spectra. The streaming STFT adds one hop.
 pub(super) const DELAY_HOPS: usize = 5;
 const WINDOW: usize = 2 * HOP;
 const BINS: usize = HOP + 1;
+const SPECTRUM_SIZE: usize = BINS * 2;
 const TARGET_RMS: f32 = 0.031_622_775; // −30 dBFS
 const POWER_DECAY_PER_HOP: f32 = 0.986_28; // 6 dB/s at 100 hops/s
 const MODEL: &[u8] = include_bytes!("dpdfnet2_48khz_hr.onnx");
 
+enum Model {
+    Tract(Box<TypedRunnableModel<TypedModel>>),
+    #[cfg(all(
+        any(target_os = "linux", target_os = "windows"),
+        target_arch = "x86_64"
+    ))]
+    Native(std::sync::Mutex<native::NativeModel>),
+}
+
+impl Model {
+    fn run(
+        &self,
+        spectrum: &[f32; SPECTRUM_SIZE],
+        state: &[f32],
+        output: &mut [f32; SPECTRUM_SIZE],
+        next_state: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            Self::Tract(model) => {
+                let spectrum = Tensor::from_shape(&[1, 1, BINS, 2], spectrum)?;
+                let state = Tensor::from_shape(&[state.len()], state)?;
+                let result = model.run(tvec!(spectrum.into(), state.into()))?;
+                output.copy_from_slice(result[0].as_slice::<f32>()?);
+                next_state.copy_from_slice(result[1].as_slice::<f32>()?);
+                Ok(())
+            }
+            #[cfg(all(
+                any(target_os = "linux", target_os = "windows"),
+                target_arch = "x86_64"
+            ))]
+            Self::Native(model) => model
+                .lock()
+                .map_err(|_| anyhow::anyhow!("DPDFNet worker lock poisoned"))?
+                .run(spectrum, state, output, next_state),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Denoiser {
-    model: Arc<TypedRunnableModel<TypedModel>>,
-    initial_state: TValue,
-    state: TValue,
+    model: Arc<Model>,
+    initial_state: Arc<[f32]>,
+    state: Vec<f32>,
+    next_state: Vec<f32>,
     analysis: Arc<dyn RealToComplex<f32>>,
     synthesis: Arc<dyn ComplexToReal<f32>>,
     scratch: Vec<Complex32>,
@@ -68,14 +114,18 @@ impl Denoiser {
         }
         ensure!(initial.len() <= state_size, "Invalid DPDFNet-2 state size");
         initial.resize(state_size, 0.0);
-        let initial_state: TValue = Tensor::from_shape(&[state_size], &initial)?.into();
-        let model = onnx
-            .model_for_proto_model(&proto)?
-            .with_input_fact(0, f32::fact([1, 1, BINS, 2]).into())?
-            .with_input_fact(1, f32::fact([state_size]).into())?
-            .into_optimized()
-            .context("Optimize DPDFNet-2")?
-            .into_runnable()?;
+        let model = if let Some(model) = Self::accelerated_model(&initial)? {
+            model
+        } else {
+            let model = onnx
+                .model_for_proto_model(&proto)?
+                .with_input_fact(0, f32::fact([1, 1, BINS, 2]).into())?
+                .with_input_fact(1, f32::fact([state_size]).into())?
+                .into_optimized()
+                .context("Optimize DPDFNet-2")?
+                .into_runnable()?;
+            Model::Tract(Box::new(model))
+        };
         let mut planner = RealFftPlanner::<f32>::new();
         let analysis = planner.plan_fft_forward(WINDOW);
         let synthesis = planner.plan_fft_inverse(WINDOW);
@@ -87,8 +137,9 @@ impl Denoiser {
         });
         Ok(Self {
             model: Arc::new(model),
-            state: initial_state.clone(),
-            initial_state,
+            state: initial.clone(),
+            next_state: vec![0.0; state_size],
+            initial_state: initial.into(),
             analysis,
             synthesis,
             scratch,
@@ -100,8 +151,22 @@ impl Denoiser {
         })
     }
 
+    fn accelerated_model(seeds: &[f32]) -> Result<Option<Model>> {
+        #[cfg(all(
+            any(target_os = "linux", target_os = "windows"),
+            target_arch = "x86_64"
+        ))]
+        if native::NativeModel::is_supported() {
+            return Ok(Some(Model::Native(std::sync::Mutex::new(
+                native::NativeModel::new(seeds)?,
+            ))));
+        }
+        let _ = seeds;
+        Ok(None)
+    }
+
     pub(super) fn reset(&mut self) {
-        self.state = self.initial_state.clone();
+        self.state.copy_from_slice(&self.initial_state);
         self.input_history.fill(0.0);
         self.overlap.fill(0.0);
         self.input_power = 0.0;
@@ -126,20 +191,18 @@ impl Denoiser {
         let mut spectrum = [Complex32::default(); BINS];
         self.analysis
             .process_with_scratch(&mut samples, &mut spectrum, &mut self.scratch)?;
-        let packed: [f32; BINS * 2] = std::array::from_fn(|i| {
+        let packed: [f32; SPECTRUM_SIZE] = std::array::from_fn(|i| {
             if i % 2 == 0 {
                 spectrum[i / 2].re
             } else {
                 spectrum[i / 2].im
             }
         });
-        let spec = Tensor::from_shape(&[1, 1, BINS, 2], &packed)?;
-        let mut result = self
-            .model
-            .run(tvec!(spec.into(), self.state.clone()))
+        let mut enhanced = [0.0; SPECTRUM_SIZE];
+        self.model
+            .run(&packed, &self.state, &mut enhanced, &mut self.next_state)
             .context("Run DPDFNet-2")?;
-        self.state = result.remove(1);
-        let enhanced = result[0].as_slice::<f32>()?;
+        std::mem::swap(&mut self.state, &mut self.next_state);
         for (bin, &[real, imaginary]) in spectrum.iter_mut().zip(enhanced.as_chunks::<2>().0) {
             *bin = Complex32::new(real, imaginary);
         }
@@ -158,4 +221,17 @@ impl Denoiser {
         }
         Ok(())
     }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+))]
+#[test]
+fn selects_native_dpdfnet_on_compatible_cpus() -> Result<()> {
+    let model = Denoiser::new()?;
+    let supports_native = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    assert_eq!(matches!(&*model.model, Model::Native(_)), supports_native);
+    Ok(())
 }

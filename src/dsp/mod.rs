@@ -1,5 +1,4 @@
 pub mod butterworth;
-mod deepfilternet;
 mod dpdfnet;
 pub mod silero;
 
@@ -21,24 +20,9 @@ pub const FLOOR_DB: f32 = -72.0;
 pub const FULL_ATTENUATION_DB: i32 = 100;
 pub const MIN_GAIN_DB: i32 = -24;
 pub const MAX_GAIN_DB: i32 = 24;
+const DENOISER_DELAY_SAMPLES: usize = dpdfnet::DELAY_HOPS * HOP;
 const DENOISER_RESTART_HOPS: usize = 12;
 pub type Frame = [f32; HOP];
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum NoiseReductionMode {
-    Performance,
-    #[default]
-    Quality,
-}
-
-impl NoiseReductionMode {
-    fn delay_hops(self) -> usize {
-        match self {
-            Self::Performance => deepfilternet::DELAY_HOPS,
-            Self::Quality => dpdfnet::DELAY_HOPS,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,7 +31,6 @@ pub struct Params {
     pub high_pass: bool,
     pub cutoff: f32,
     pub denoise: bool,
-    pub noise_mode: NoiseReductionMode,
     #[serde(deserialize_with = "deserialize_decibels::<_, FULL_ATTENUATION_DB>")]
     pub attenuation: i32,
     pub gate: bool,
@@ -64,7 +47,6 @@ impl Default for Params {
             high_pass: true,
             cutoff: 80.0,
             denoise: true,
-            noise_mode: NoiseReductionMode::default(),
             attenuation: FULL_ATTENUATION_DB,
             gate: true,
             threshold: 0.60,
@@ -193,50 +175,12 @@ impl Gain {
 }
 
 #[derive(Clone)]
-enum Denoiser {
-    Performance(Box<deepfilternet::Denoiser>),
-    Quality(Box<dpdfnet::Denoiser>),
-}
-
-impl Denoiser {
-    fn new(mode: NoiseReductionMode) -> Result<Self> {
-        Ok(match mode {
-            NoiseReductionMode::Performance => {
-                Self::Performance(Box::new(deepfilternet::Denoiser::new()?))
-            }
-            NoiseReductionMode::Quality => Self::Quality(Box::new(dpdfnet::Denoiser::new()?)),
-        })
-    }
-
-    fn mode(&self) -> NoiseReductionMode {
-        match self {
-            Self::Performance(_) => NoiseReductionMode::Performance,
-            Self::Quality(_) => NoiseReductionMode::Quality,
-        }
-    }
-
-    fn reset(&mut self) {
-        match self {
-            Self::Performance(model) => model.reset(),
-            Self::Quality(model) => model.reset(),
-        }
-    }
-
-    fn process(&mut self, input: &Frame, output: &mut Frame) -> Result<()> {
-        match self {
-            Self::Performance(model) => model.process(input, output),
-            Self::Quality(model) => model.process(input, output),
-        }
-    }
-}
-
-#[derive(Clone)]
 pub struct Pipeline {
     input_gain: Gain,
     high_pass: HighPass,
     high_pass_mix: f32,
     dry_delay: Delay,
-    denoiser: Denoiser,
+    denoiser: Box<dpdfnet::Denoiser>,
     denoiser_mix: f32,
     denoiser_warmup: usize,
     vad_delay: Option<Delay>,
@@ -254,19 +198,17 @@ impl Pipeline {
     /// Build on the worker that will run inference.
     pub fn new(params: Params) -> Result<Self> {
         let params = params.sanitized();
-        let delay_hops = params.noise_mode.delay_hops();
-        let denoiser_delay = delay_hops * HOP;
         Ok(Self {
             input_gain: Gain::new(params.input_gain_db),
             high_pass: HighPass::new(params.cutoff),
             high_pass_mix: f32::from(params.high_pass),
-            dry_delay: Delay::new(denoiser_delay),
-            denoiser: Denoiser::new(params.noise_mode)?,
+            dry_delay: Delay::new(DENOISER_DELAY_SAMPLES),
+            denoiser: Box::new(dpdfnet::Denoiser::new()?),
             denoiser_mix: 0.0,
-            denoiser_warmup: delay_hops,
+            denoiser_warmup: dpdfnet::DELAY_HOPS,
             vad_delay: params
                 .gate
-                .then(|| Delay::new(DELAY_SAMPLES - denoiser_delay)),
+                .then(|| Delay::new(DELAY_SAMPLES - DENOISER_DELAY_SAMPLES)),
             detector: Detector::new()?,
             decimator: Decimator::default(),
             vad_buffer: [0.0; CHUNK],
@@ -281,7 +223,7 @@ impl Pipeline {
     pub(crate) fn for_capture(&self, gate_enabled: bool) -> Self {
         let mut pipeline = self.clone();
         pipeline.vad_delay =
-            gate_enabled.then(|| Delay::new(DELAY_SAMPLES - self.dry_delay.samples.len()));
+            gate_enabled.then(|| Delay::new(DELAY_SAMPLES - DENOISER_DELAY_SAMPLES));
         pipeline.gate_was_enabled = gate_enabled;
         pipeline
     }
@@ -290,15 +232,11 @@ impl Pipeline {
         gate_enabled && self.vad_delay.is_none()
     }
 
-    pub(crate) fn noise_mode(&self) -> NoiseReductionMode {
-        self.denoiser.mode()
-    }
-
     pub fn delay_samples(&self) -> usize {
         if self.vad_delay.is_some() {
             DELAY_SAMPLES
         } else {
-            self.dry_delay.samples.len()
+            DENOISER_DELAY_SAMPLES
         }
     }
 

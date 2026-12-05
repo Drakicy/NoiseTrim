@@ -1,3 +1,5 @@
+#[cfg(native_pipewire)]
+mod pipewire;
 mod playback_queue;
 #[cfg(target_os = "linux")]
 mod virtual_mic;
@@ -23,19 +25,17 @@ use cpal::{
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
 
-use playback_queue::PlaybackQueue;
+use playback_queue::{LateAudio, PlaybackQueue};
 
 use crate::{
-    dsp::{
-        FLOOR_DB, Frame, HOP, Levels, NoiseReductionMode, Params, Pipeline, RATE, db_from_power,
-    },
+    dsp::{FLOOR_DB, Frame, HOP, Levels, Params, Pipeline, RATE, db_from_power},
     resample::{Converter, Drift},
 };
 
 #[cfg(target_os = "linux")]
 use virtual_mic::CaptureWatch;
 #[cfg(target_os = "windows")]
-use wasapi::CaptureWatch;
+use wasapi::{AudioPriority, CaptureWatch, Direction, LowLatencyStream};
 
 /// Provide the Pulse client with a correctly sized local authentication field.
 /// A private Unix socket can use peer credentials even on a fresh install
@@ -273,8 +273,7 @@ impl Controls {
         self.flags.store(
             u32::from(params.high_pass)
                 | (u32::from(params.denoise) << 1)
-                | (u32::from(params.gate) << 2)
-                | (u32::from(params.noise_mode == NoiseReductionMode::Performance) << 3),
+                | (u32::from(params.gate) << 2),
             Relaxed,
         );
         self.cutoff.store(params.cutoff.to_bits(), Relaxed);
@@ -290,11 +289,6 @@ impl Controls {
             input_gain_db: self.input_gain_db.load(Relaxed),
             high_pass: flags & 1 != 0,
             denoise: flags & 2 != 0,
-            noise_mode: if flags & 8 == 0 {
-                NoiseReductionMode::Quality
-            } else {
-                NoiseReductionMode::Performance
-            },
             gate: flags & 4 != 0,
             cutoff: f32::from_bits(self.cutoff.load(Relaxed)),
             attenuation: self.attenuation.load(Relaxed),
@@ -604,16 +598,16 @@ impl Worker {
         listener: Option<&Listener>,
     ) -> Result<()> {
         // Keep a clean initial state for each period of capture.
-        let mut template = Pipeline::new(self.controls.load())?;
+        let template = Pipeline::new(self.controls.load())?;
         let listener_signal = ListenerSignal::new();
         let mut retry_delay = FIRST_RETRY;
         while !self.stop.load(Relaxed) {
-            let result = Routing::open(route.as_ref(), listener, &listener_signal).and_then(
+            let result = Routing::open(input, route.as_ref(), listener, &listener_signal).and_then(
                 |mut routing| {
                     self.run_route(
                         input,
                         &mut routing,
-                        &mut template,
+                        &template,
                         &listener_signal,
                         &mut retry_delay,
                     )
@@ -630,22 +624,21 @@ impl Worker {
         &mut self,
         input: &str,
         routing: &mut Routing,
-        template: &mut Pipeline,
+        template: &Pipeline,
         listener_signal: &ListenerSignal,
         retry_delay: &mut Duration,
     ) -> Result<()> {
         let mut active = None;
+        #[cfg(target_os = "windows")]
+        let mut priority = None;
         let mut check_at = Instant::now();
 
         while !self.stop.load(Relaxed) {
-            let params = self.controls.load();
-            if template.noise_mode() != params.noise_mode {
-                active = None;
-                self.meters.output.store(FLOOR_DB.to_bits(), Relaxed);
-                self.set_state(State::Starting);
-                *template = Pipeline::new(params)?;
-                check_at = Instant::now();
+            #[cfg(target_os = "windows")]
+            if active.is_none() {
+                priority = None;
             }
+            let params = self.controls.load();
             let now = Instant::now();
             if listener_signal.take() || now >= check_at {
                 let (demand, interval) = routing.demand()?;
@@ -653,7 +646,11 @@ impl Worker {
                     if active.is_none() {
                         routing.check_endpoint()?;
                         match self.open_streams(input, routing, template, params.gate) {
-                            Ok(streams) => active = Some(streams),
+                            Ok(streams) => {
+                                active = Some(streams);
+                                #[cfg(target_os = "windows")]
+                                priority.get_or_insert_with(AudioPriority::new);
+                            }
                             Err(error) => {
                                 self.wait_to_reconnect(error, retry_delay)?;
                                 check_at = Instant::now();
@@ -720,6 +717,19 @@ impl Worker {
         gate_enabled: bool,
     ) -> Result<Streams> {
         let input = device(input, true).context("Find the selected microphone")?;
+        #[cfg(native_pipewire)]
+        if let Routing::Native(source, _) = routing {
+            let pipeline = template.for_capture(gate_enabled);
+            let output = Output::open_native(source, self.meters.clone());
+            let capture = Active::new_native(source, &input.id()?, pipeline, self.meters.clone())?;
+            return Ok(Streams {
+                capture,
+                output,
+                capture_activity: StreamActivity::new(self.meters.capture_frames.load(Relaxed)),
+                playback_activity: StreamActivity::new(self.meters.playback_frames.load(Relaxed)),
+                pulse: None,
+            });
+        }
         let destination = routing.destination()?;
         #[cfg(target_os = "linux")]
         let pulse = virtual_mic::StreamDevices::new(&input.id()?, &destination.id()?)?;
@@ -778,9 +788,20 @@ impl Streams {
         if let Some(devices) = &mut self.pulse {
             devices.check(now)?;
         }
+        #[cfg(native_pipewire)]
+        if let AudioStream::PipeWireCapture { stream } = &self.capture._capture {
+            stream.check()?;
+        }
         self.capture_activity
             .check(meters.capture_frames.load(Relaxed), now)
             .context("Microphone stream stopped delivering audio")?;
+        #[cfg(native_pipewire)]
+        if let AudioStream::PipeWirePlayback { stream } = &self.output._stream
+            && !stream.source.is_streaming()
+        {
+            self.playback_activity = StreamActivity::new(meters.playback_frames.load(Relaxed));
+            return Ok(());
+        }
         self.playback_activity
             .check(meters.playback_frames.load(Relaxed), now)
             .context("Output stream stopped requesting audio")
@@ -827,6 +848,8 @@ fn loss_of_callbacks_requires_reconnecting() -> Result<()> {
 }
 
 enum Routing {
+    #[cfg(native_pipewire)]
+    Native(std::rc::Rc<pipewire::Source>, bool),
     Hardware(String),
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     WatchedOutput(String, CaptureWatch),
@@ -837,11 +860,12 @@ enum Routing {
 
 impl Routing {
     fn open(
+        input: &str,
         route: Option<&Route>,
         listener: Option<&Listener>,
         signal: &Arc<ListenerSignal>,
     ) -> Result<Self> {
-        let _ = (listener, signal);
+        let _ = (input, listener, signal);
         match route {
             Some(Route::Hardware(id)) => {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -854,8 +878,14 @@ impl Routing {
             }
             #[cfg(target_os = "linux")]
             Some(Route::VirtualMic) => {
-                let mut endpoint = virtual_mic::VirtualMic::new()?;
                 let watched = matches!(listener, Some(Listener::VirtualMic));
+                #[cfg(native_pipewire)]
+                match pipewire::Source::try_open(input, Arc::clone(signal)) {
+                    Ok(Some(source)) => return Ok(Self::Native(source, watched)),
+                    Ok(None) => {}
+                    Err(error) => eprintln!("Use PulseAudio for the virtual microphone: {error:#}"),
+                }
+                let mut endpoint = virtual_mic::VirtualMic::new()?;
                 if watched {
                     endpoint.watch_listener(signal);
                 }
@@ -869,6 +899,11 @@ impl Routing {
 
     fn demand(&mut self) -> Result<(bool, Duration)> {
         Ok(match self {
+            #[cfg(native_pipewire)]
+            Self::Native(source, watched) => {
+                source.check()?;
+                (!*watched || source.is_streaming(), Duration::from_secs(1))
+            }
             Self::Hardware(_) | Self::DefaultOutput => (true, Duration::from_secs(60)),
             #[cfg(target_os = "linux")]
             Self::Virtual(_, false) => (true, Duration::from_secs(60)),
@@ -889,6 +924,8 @@ impl Routing {
 
     fn destination(&self) -> Result<Device> {
         match self {
+            #[cfg(native_pipewire)]
+            Self::Native(_, _) => unreachable!("PipeWire routes open their own streams"),
             Self::Hardware(id) => device(id, false),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::WatchedOutput(id, _) => device(id, false),
@@ -915,10 +952,28 @@ impl Routing {
     }
 }
 
+enum AudioStream {
+    #[cfg(native_pipewire)]
+    PipeWireCapture {
+        stream: pipewire::Capture,
+    },
+    #[cfg(native_pipewire)]
+    PipeWirePlayback {
+        stream: pipewire::Playback,
+    },
+    Cpal {
+        _stream: Stream,
+    },
+    #[cfg(target_os = "windows")]
+    LowLatency {
+        _stream: LowLatencyStream,
+    },
+}
+
 struct Output {
-    _stream: Stream,
+    _stream: AudioStream,
     queue: Producer<f32>,
-    converter: Converter,
+    converter: Option<Converter>,
     rate: usize,
     drift: Drift,
     meters: Arc<Meters>,
@@ -933,9 +988,6 @@ impl Output {
             .context("Read output format")?;
         let rate = config.sample_rate() as usize;
         ensure!(rate >= 8_000, "Unsupported audio sample rate");
-        meters
-            .playback_target
-            .store(PlaybackQueue::initial_target(rate) as u32, Relaxed);
         let (queue, receiver) = RingBuffer::new(rate / 4);
         let stream = open_playback(
             &device,
@@ -946,16 +998,31 @@ impl Output {
             error_tx,
         )
         .context("Open output")?;
-        stream.play().context("Start output")?;
         Ok(Self {
             _stream: stream,
             queue,
-            converter: Converter::new(RATE, rate, HOP)?,
+            converter: Some(Converter::new(RATE, rate, HOP)?),
             rate,
             drift: Drift::new(),
             meters,
             errors,
         })
+    }
+
+    #[cfg(native_pipewire)]
+    fn open_native(source: &std::rc::Rc<pipewire::Source>, meters: Arc<Meters>) -> Self {
+        let (queue, receiver) = RingBuffer::new(RATE / 4);
+        let (_error_tx, errors) = mpsc::sync_channel(2);
+        let stream = source.playback(pipewire_playback(receiver, meters.clone()));
+        Self {
+            _stream: AudioStream::PipeWirePlayback { stream },
+            queue,
+            converter: None,
+            rate: RATE,
+            drift: Drift::new(),
+            meters,
+            errors,
+        }
     }
 
     fn check(&self) -> Result<()> {
@@ -966,11 +1033,21 @@ impl Output {
     }
 
     fn write(&mut self, audio: &Frame) -> Result<()> {
-        let target = self.meters.playback_target.load(Relaxed) as usize;
-        let queued = self.queue.buffer().capacity() - self.queue.slots();
-        let trim = self.drift.trim(queued, target, self.rate);
-        self.converter.trim(trim)?;
-        let audio = self.converter.run(audio)?;
+        #[cfg(native_pipewire)]
+        if let AudioStream::PipeWirePlayback { stream } = &self._stream
+            && !stream.source.is_streaming()
+        {
+            return Ok(());
+        }
+        let audio = if let Some(converter) = &mut self.converter {
+            let target = self.meters.playback_target.load(Relaxed) as usize;
+            let queued = self.queue.buffer().capacity() - self.queue.slots();
+            let trim = self.drift.trim(queued, target, self.rate);
+            converter.trim(trim)?;
+            converter.run(audio)?
+        } else {
+            audio.as_slice()
+        };
         let dropped = self.queue.push_partial_slice(audio).1.len();
         self.meters
             .output_dropped
@@ -980,7 +1057,7 @@ impl Output {
 }
 
 struct Active {
-    _capture: Stream,
+    _capture: AudioStream,
     input: Consumer<f32>,
     errors: Receiver<anyhow::Error>,
     pipeline: Pipeline,
@@ -1018,8 +1095,6 @@ impl Active {
             error_tx,
         )
         .context("Open microphone")?;
-        capture.play().context("Start microphone")?;
-
         Ok(Self {
             _capture: capture,
             input: capture_rx,
@@ -1030,6 +1105,31 @@ impl Active {
             frame: [0.0; HOP],
             fill: 0,
             input_rate,
+            hop_count: 0,
+        })
+    }
+
+    #[cfg(native_pipewire)]
+    fn new_native(
+        source: &pipewire::Source,
+        input: &DeviceId,
+        pipeline: Pipeline,
+        meters: Arc<Meters>,
+    ) -> Result<Self> {
+        let (capture_tx, capture_rx) = RingBuffer::new(RATE / 4);
+        let (_error_tx, errors) = mpsc::sync_channel(2);
+        meters.capture_quantum.store(0, Relaxed);
+        let stream = source.capture(input, capture_audio(capture_tx, meters, 1))?;
+        Ok(Self {
+            _capture: AudioStream::PipeWireCapture { stream },
+            input: capture_rx,
+            errors,
+            pipeline,
+            input_converter: None,
+            input_buffer: vec![0.0; HOP],
+            frame: [0.0; HOP],
+            fill: 0,
+            input_rate: RATE,
             hop_count: 0,
         })
     }
@@ -1048,8 +1148,10 @@ impl Active {
         let backlog = self.input.slots();
         let quantum = meters.capture_quantum.load(Relaxed) as usize;
         let max_backlog = (self.input_rate * 60 / 1_000).max(quantum + 2 * self.input_buffer.len());
-        let excess = backlog.saturating_sub(max_backlog);
-        if excess > 0 {
+        if backlog > max_backlog {
+            // Catch up to the current microphone audio after a long worker stall.
+            let keep = quantum.max(self.input_buffer.len()) + self.input_buffer.len();
+            let excess = backlog - keep;
             self.input.read_chunk(excess)?.commit_all();
             meters.input_dropped.fetch_add(excess as u32, Relaxed);
         }
@@ -1127,7 +1229,18 @@ fn open_capture(
     output: Producer<f32>,
     meters: Arc<Meters>,
     errors: SyncSender<anyhow::Error>,
-) -> Result<Stream> {
+) -> Result<AudioStream> {
+    #[cfg(target_os = "windows")]
+    if format == SampleFormat::F32
+        && let Ok(id) = device.id()
+        && let Some(stream) =
+            LowLatencyStream::open(id, &config, Direction::Capture, errors.clone())
+    {
+        let callback = capture_audio(output, meters, config.channels as usize);
+        return Ok(AudioStream::LowLatency {
+            _stream: stream.capture(callback)?,
+        });
+    }
     pcm_format!(format, capture, device, config, output, meters, errors)
 }
 
@@ -1138,7 +1251,25 @@ fn open_playback(
     input: Consumer<f32>,
     meters: Arc<Meters>,
     errors: SyncSender<anyhow::Error>,
-) -> Result<Stream> {
+) -> Result<AudioStream> {
+    #[cfg(target_os = "windows")]
+    if format == SampleFormat::F32
+        && let Ok(id) = device.id()
+        && let Some(stream) =
+            LowLatencyStream::open(id, &config, Direction::Playback, errors.clone())
+    {
+        let callback = playback_audio(
+            input,
+            meters,
+            config.channels as usize,
+            config.sample_rate as usize,
+            Some(stream.period()),
+            true,
+        );
+        return Ok(AudioStream::LowLatency {
+            _stream: stream.playback(callback)?,
+        });
+    }
     pcm_format!(format, playback, device, config, input, meters, errors)
 }
 
@@ -1162,122 +1293,347 @@ fn report_error(
 fn capture<T>(
     device: &Device,
     config: StreamConfig,
-    mut output: Producer<f32>,
+    output: Producer<f32>,
     meters: Arc<Meters>,
     errors: SyncSender<anyhow::Error>,
-) -> Result<Stream>
+) -> Result<AudioStream>
+where
+    T: SizedSample + 'static,
+    f32: FromSample<T>,
+{
+    let mut callback = capture_audio(output, meters.clone(), config.channels as usize);
+    let stream = device.build_input_stream(
+        config,
+        move |data: &[T], _| callback(data),
+        move |error| report_error(error, "Microphone", &meters, &errors),
+        Some(Duration::from_secs(2)),
+    )?;
+    stream.play().context("Start microphone")?;
+    Ok(AudioStream::Cpal { _stream: stream })
+}
+
+fn capture_audio<T>(
+    mut output: Producer<f32>,
+    meters: Arc<Meters>,
+    channels: usize,
+) -> impl FnMut(&[T]) + Send
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
-    let channels = config.channels as usize;
-    let error_meters = meters.clone();
     let worker = thread::current();
-    Ok(device.build_input_stream(
-        config,
-        move |data: &[T], _| {
-            let frames = data.len() / channels;
-            meters.capture_frames.fetch_add(frames as u32, Relaxed);
-            let take = output.slots().min(frames);
-            meters.capture_quantum.fetch_max(frames as u32, Relaxed);
-            if let Ok(mut chunk) = output.write_chunk(take) {
-                let (first, second) = chunk.as_mut_slices();
-                for (destination, frame) in first
-                    .iter_mut()
-                    .chain(second)
-                    .zip(data.chunks_exact(channels))
-                {
-                    let sum: f64 = frame
-                        .iter()
-                        .map(|s| s.to_sample::<f32>())
-                        .filter(|s| s.is_finite())
-                        .map(f64::from)
-                        .sum();
-                    *destination = (sum / channels as f64).clamp(-1.0, 1.0) as f32;
-                }
+    move |data| {
+        let frames = data.len() / channels;
+        meters.capture_frames.fetch_add(frames as u32, Relaxed);
+        let take = output.slots().min(frames);
+        meters.capture_quantum.fetch_max(frames as u32, Relaxed);
+        if let Ok(mut chunk) = output.write_chunk(take) {
+            let (first, second) = chunk.as_mut_slices();
+            for (destination, frame) in first
+                .iter_mut()
+                .chain(second)
+                .zip(data.chunks_exact(channels))
+            {
+                let sum: f64 = frame
+                    .iter()
+                    .map(|s| s.to_sample::<f32>())
+                    .filter(|s| s.is_finite())
+                    .map(f64::from)
+                    .sum();
+                *destination = (sum / channels as f64).clamp(-1.0, 1.0) as f32;
+            }
+            chunk.commit_all();
+            worker.unpark();
+        }
+        if frames > take {
+            meters
+                .input_dropped
+                .fetch_add((frames - take) as u32, Relaxed);
+        }
+    }
+}
+
+/// Keep the virtual microphone on a stable timeline within the PipeWire graph.
+/// Any sample that missed its deadline is replaced once and discarded when it arrives.
+#[cfg(native_pipewire)]
+fn pipewire_playback(
+    mut ring: Consumer<f32>,
+    meters: Arc<Meters>,
+) -> impl FnMut(&mut [f32]) + Send {
+    let mut primed = false;
+    let mut late = LateAudio::default();
+    let mut target = 2 * HOP;
+    let mut input_dropped = meters.input_dropped.load(Relaxed);
+    let mut playback_at = Instant::now();
+    move |data| {
+        let now = Instant::now();
+        let dropped = meters.input_dropped.load(Relaxed);
+        let available = ring.slots();
+        let frames = data.len();
+        let mut a = frames;
+        let mut b = HOP;
+        while a != 0 {
+            (a, b) = (b % a, a);
+        }
+        let needed = (frames + HOP.saturating_sub(b) + HOP).max(2 * HOP);
+        // Re-prime if the graph wakes after suspension or a capture overrun.
+        if now.duration_since(playback_at) > Duration::from_millis(150) || input_dropped != dropped
+        {
+            if let Ok(chunk) = ring.read_chunk(available.saturating_sub(HOP)) {
                 chunk.commit_all();
-                worker.unpark();
             }
-            if frames > take {
-                meters
-                    .input_dropped
-                    .fetch_add((frames - take) as u32, Relaxed);
+            late = LateAudio::default();
+            primed = false;
+            target = 2 * HOP;
+        }
+        if needed > target {
+            target = needed;
+            primed = false;
+        }
+        input_dropped = dropped;
+        playback_at = now;
+        meters.playback_frames.fetch_add(frames as u32, Relaxed);
+        data.fill(0.0);
+        late.discard(&mut ring);
+        primed |= ring.slots() >= target;
+        if primed {
+            // Recover from a capture burst without replaying stale audio.
+            let surplus = ring.slots().saturating_sub(target + 3 * HOP);
+            if surplus > 0 {
+                let trim = ring.slots() - target;
+                if let Ok(chunk) = ring.read_chunk(trim) {
+                    chunk.commit_all();
+                }
+                meters.output_dropped.fetch_add(trim as u32, Relaxed);
             }
-        },
-        move |error| report_error(error, "Microphone", &error_meters, &errors),
-        Some(Duration::from_secs(2)),
-    )?)
+            let (played, missing) = ring.pop_partial_slice(data);
+            for sample in played {
+                *sample = sample.clamp(-1.0, 1.0);
+            }
+            if !missing.is_empty() {
+                meters.underruns.fetch_add(1, Relaxed);
+            }
+            if late.complete_period(missing.len()) {
+                primed = false;
+            }
+        }
+        if meters.enabled.load(Relaxed) {
+            let power: f32 = data.iter().map(|sample| sample * sample).sum();
+            meters.output.store(
+                db_from_power(power / frames.max(1) as f32).to_bits(),
+                Relaxed,
+            );
+        }
+    }
+}
+
+#[cfg(all(test, native_pipewire))]
+#[test]
+fn pipewire_render_discards_late_samples_and_recovers_after_a_lost_quantum() -> Result<()> {
+    let (mut output, input) = RingBuffer::new(8 * HOP);
+    let meters = Arc::new(Meters::new());
+    let mut render = pipewire_playback(input, meters);
+    let mut data = [0.0; HOP];
+
+    output.push_entire_slice(&[0.1; 2 * HOP])?;
+    render(&mut data);
+    render(&mut data);
+
+    render(&mut data);
+    assert_eq!(data, [0.0; HOP]);
+    output.push_entire_slice(&[0.3; HOP])?;
+    output.push_entire_slice(&[0.4; HOP])?;
+    render(&mut data);
+    assert_eq!(data, [0.4; HOP]);
+
+    render(&mut data);
+    output.push_entire_slice(&[0.5; HOP])?;
+    render(&mut data);
+    assert_eq!(data, [0.0; HOP]);
+    output.push_entire_slice(&[0.6; 2 * HOP])?;
+    render(&mut data);
+    assert_eq!(data, [0.6; HOP]);
+    Ok(())
 }
 
 fn playback<T>(
     device: &Device,
     config: StreamConfig,
-    mut input: Consumer<f32>,
+    input: Consumer<f32>,
     meters: Arc<Meters>,
     errors: SyncSender<anyhow::Error>,
-) -> Result<Stream>
+) -> Result<AudioStream>
+where
+    T: SizedSample + FromSample<f32> + 'static,
+{
+    let mut callback = playback_audio(
+        input,
+        meters.clone(),
+        config.channels as usize,
+        config.sample_rate as usize,
+        None,
+        cfg!(target_os = "windows"),
+    );
+    let stream = device.build_output_stream(
+        config,
+        move |data: &mut [T], _| callback(data),
+        move |error| report_error(error, "Output", &meters, &errors),
+        Some(Duration::from_secs(2)),
+    )?;
+    stream.play().context("Start output")?;
+    Ok(AudioStream::Cpal { _stream: stream })
+}
+
+fn playback_audio<T>(
+    mut input: Consumer<f32>,
+    meters: Arc<Meters>,
+    channels: usize,
+    rate: usize,
+    period: Option<usize>,
+    discard_late: bool,
+) -> impl FnMut(&mut [T]) + Send
 where
     T: SizedSample + FromSample<f32>,
 {
-    let channels = config.channels as usize;
-    let rate = config.sample_rate as usize;
-    let error_meters = meters.clone();
     let mut primed = false;
-    let mut buffer = PlaybackQueue::new(rate, Instant::now());
-    Ok(device.build_output_stream(
-        config,
-        move |data: &mut [T], _| {
-            data.fill(T::EQUILIBRIUM);
-            let frames = data.len() / channels;
-            meters.playback_frames.fetch_add(frames as u32, Relaxed);
-            let now = Instant::now();
-            let available = input.slots();
-            let target = buffer.observe(frames, now);
-            meters.playback_target.store(target as u32, Relaxed);
-            if !primed {
-                primed = available >= target;
-            }
-            let measure = meters.enabled.load(Relaxed);
-            let mut power = 0.0;
-            if primed {
-                let surplus = available.saturating_sub(target + rate * 45 / 1_000);
-                if surplus > 0
-                    && let Ok(old) = input.read_chunk(surplus)
-                {
-                    old.commit_all();
-                    meters.output_dropped.fetch_add(surplus as u32, Relaxed);
-                }
-                let take = (available - surplus).min(frames);
-                if let Ok(chunk) = input.read_chunk(take) {
-                    let (first, second) = chunk.as_slices();
-                    for (frame, &sample) in data
-                        .chunks_exact_mut(channels)
-                        .zip(first.iter().chain(second))
-                    {
-                        let sample = sample.clamp(-1.0, 1.0);
-                        if measure {
-                            power += sample * sample;
-                        }
-                        frame.fill(T::from_sample(sample));
-                    }
+    let start = Instant::now();
+    let mut buffer = PlaybackQueue::new(rate, period, start);
+    let mut late = LateAudio::default();
+    let mut captured_drops = meters.input_dropped.load(Relaxed);
+    let mut playback_at = start;
+    meters
+        .playback_target
+        .store(buffer.target() as u32, Relaxed);
+    move |data| {
+        data.fill(T::EQUILIBRIUM);
+        let frames = data.len() / channels;
+        meters.playback_frames.fetch_add(frames as u32, Relaxed);
+        let now = Instant::now();
+        if discard_late {
+            let dropped = meters.input_dropped.load(Relaxed);
+            if now.duration_since(playback_at) > Duration::from_millis(150)
+                || dropped != captured_drops
+            {
+                // Capture may have lost samples while the stream was suspended.
+                late = LateAudio::default();
+                primed = false;
+                let stale = input.slots().saturating_sub(rate / 100);
+                if let Ok(chunk) = input.read_chunk(stale) {
                     chunk.commit_all();
-                }
-                if take < frames {
-                    primed = false;
-                    meters.underruns.fetch_add(1, Relaxed);
-                    meters
-                        .playback_target
-                        .store(buffer.underrun(now) as u32, Relaxed);
+                    meters.output_dropped.fetch_add(stale as u32, Relaxed);
                 }
             }
-            if measure {
-                meters.output.store(
-                    db_from_power(power / frames.max(1) as f32).to_bits(),
-                    Relaxed,
-                );
+            captured_drops = dropped;
+            playback_at = now;
+            late.discard(&mut input);
+        }
+        let available = input.slots();
+        let target = buffer.observe(frames, now);
+        meters.playback_target.store(target as u32, Relaxed);
+        if !primed {
+            primed = available >= target;
+        }
+        let measure = meters.enabled.load(Relaxed);
+        let mut power = 0.0;
+        if primed {
+            let stale_margin_ms = if discard_late { 30 } else { 45 };
+            let surplus = if available > target + rate * stale_margin_ms / 1_000 {
+                // Reclaim stale queued audio after a stall in one pass.
+                available.saturating_sub(target.max(frames))
+            } else {
+                0
+            };
+            if surplus > 0
+                && let Ok(old) = input.read_chunk(surplus)
+            {
+                old.commit_all();
+                meters.output_dropped.fetch_add(surplus as u32, Relaxed);
             }
-        },
-        move |error| report_error(error, "Output", &error_meters, &errors),
-        Some(Duration::from_secs(2)),
-    )?)
+            let take = (available - surplus).min(frames);
+            if let Ok(chunk) = input.read_chunk(take) {
+                let (first, second) = chunk.as_slices();
+                for (frame, &sample) in data
+                    .chunks_exact_mut(channels)
+                    .zip(first.iter().chain(second))
+                {
+                    let sample = sample.clamp(-1.0, 1.0);
+                    if measure {
+                        power += sample * sample;
+                    }
+                    frame.fill(T::from_sample(sample));
+                }
+                chunk.commit_all();
+            }
+            let missing = frames - take;
+            if missing > 0 {
+                meters.underruns.fetch_add(1, Relaxed);
+            }
+            let rebuffer = if discard_late {
+                late.complete_period(missing)
+            } else {
+                missing > 0
+            };
+            if rebuffer {
+                primed = false;
+                meters
+                    .playback_target
+                    .store(buffer.underrun(now) as u32, Relaxed);
+            }
+        }
+        if measure {
+            meters.output.store(
+                db_from_power(power / frames.max(1) as f32).to_bits(),
+                Relaxed,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn playback_recovers_to_its_target_after_a_stall() -> Result<()> {
+    let meters = Arc::new(Meters::new());
+    let (mut output, input) = RingBuffer::new(4_000);
+    let mut playback = playback_audio(input, meters.clone(), 1, 48_000, None, false);
+    let target = meters.playback_target.load(Relaxed) as usize;
+    output.push_entire_slice(&[0.0; 2_400])?;
+    output.push_entire_slice(&vec![0.25; target])?;
+
+    let mut samples = [0.0_f32; 480];
+    playback(&mut samples);
+    assert_eq!(samples, [0.25; 480]);
+    assert_eq!(meters.output_dropped.load(Relaxed), 2_400);
+    assert_eq!(meters.underruns.load(Relaxed), 0);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn deadline_playback_resumes_after_an_isolated_miss_and_a_capture_gap() -> Result<()> {
+    let meters = Arc::new(Meters::new());
+    let (mut output, input) = RingBuffer::new(8 * HOP);
+    let mut render = playback_audio(input, meters.clone(), 2, RATE, Some(HOP), true);
+    let mut stereo = [0.0_f32; HOP * 2];
+
+    output.push_entire_slice(&[0.1; HOP * 2])?;
+    render(&mut stereo);
+    render(&mut stereo);
+
+    render(&mut stereo);
+    assert_eq!(stereo, [0.0; HOP * 2]);
+    output.push_entire_slice(&[0.2; HOP])?;
+    output.push_entire_slice(&[0.3; HOP])?;
+    render(&mut stereo);
+    assert_eq!(stereo, [0.3; HOP * 2]);
+
+    render(&mut stereo);
+    output.push_entire_slice(&[0.4; HOP])?;
+    render(&mut stereo);
+    assert_eq!(stereo, [0.0; HOP * 2]);
+    let target = meters.playback_target.load(Relaxed) as usize;
+    output.push_entire_slice(&vec![0.5; target])?;
+    render(&mut stereo);
+    assert_eq!(stereo, [0.5; HOP * 2]);
+    assert_eq!(meters.underruns.load(Relaxed), 3);
+    Ok(())
 }

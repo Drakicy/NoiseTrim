@@ -1,0 +1,148 @@
+use std::{ffi::c_char, io::Read, ptr::NonNull};
+
+use anyhow::{Context, Result, ensure};
+use flate2::read::GzDecoder;
+use ring::digest::{SHA256, digest};
+
+use super::{HOP, MODEL, RATE, SPECTRUM_SIZE};
+
+const MODEL_ID: i32 = 2;
+const MODEL_HASH: &str = "7f0575a5cec0ba4ffd8f8bd657e06d007e4ccdd955d76faab922b9d3291dc14b";
+const WEIGHTS: &[u8] = include_bytes!("native/weights.f32.gz");
+const WEIGHTS_HASH: &str = "cb7248b8fccbff7b32f254ec2ed0061e604514b2ccd98d997cd081a876424e7b";
+
+#[repr(C)]
+struct ContextHandle {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct ModelInfo {
+    abi_version: u32,
+    name: *const c_char,
+    weights_sha256: *const c_char,
+    sample_rate: u32,
+    hop_samples: u32,
+    spectrum_floats: usize,
+    state_floats: usize,
+    weight_floats: usize,
+}
+
+unsafe extern "C" {
+    fn dpdfnet_cpu_supported() -> i32;
+    fn dpdfnet_get_model_info(id: i32) -> *const ModelInfo;
+    fn dpdfnet_create(id: i32, weights: *const f32, count: usize) -> *mut ContextHandle;
+    fn dpdfnet_init_state(id: i32, state: *mut f32) -> i32;
+    fn dpdfnet_process(
+        model: *mut ContextHandle,
+        spectrum: *const f32,
+        state: *const f32,
+        output: *mut f32,
+        next_state: *mut f32,
+    ) -> i32;
+    fn dpdfnet_destroy(model: *mut ContextHandle);
+}
+
+pub(super) struct NativeModel {
+    model: NonNull<ContextHandle>,
+    state_size: usize,
+}
+
+// The C context has no thread affinity. Inference requires an exclusive borrow.
+unsafe impl Send for NativeModel {}
+
+impl NativeModel {
+    pub(super) fn is_supported() -> bool {
+        // The native feature query checks CPU features and OS support for AVX registers.
+        unsafe { dpdfnet_cpu_supported() != 0 }
+    }
+
+    pub(super) fn new(seeds: &[f32]) -> Result<Self> {
+        let info = unsafe { dpdfnet_get_model_info(MODEL_ID).as_ref() }
+            .context("Missing native DPDFNet-2 model")?;
+        ensure!(
+            info.abi_version == 1
+                && info.sample_rate as usize == RATE
+                && info.hop_samples as usize == HOP
+                && info.spectrum_floats == SPECTRUM_SIZE
+                && info.state_floats == seeds.len(),
+            "Unexpected native DPDFNet-2 model dimensions"
+        );
+        ensure!(
+            hash(MODEL) == MODEL_HASH,
+            "Native weights target a different model"
+        );
+        let mut bytes = vec![0; info.weight_floats * size_of::<f32>()];
+        GzDecoder::new(WEIGHTS).read_exact(&mut bytes)?;
+        ensure!(
+            hash(&bytes) == WEIGHTS_HASH,
+            "Check native DPDFNet-2 weights"
+        );
+        let weights: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&word| f32::from_le_bytes(word))
+            .collect();
+        let mut native_seeds = vec![0.0; info.state_floats];
+        // The size of both the weight and state buffers was checked against the native metadata.
+        ensure!(
+            unsafe { dpdfnet_init_state(MODEL_ID, native_seeds.as_mut_ptr()) } == 0,
+            "Read native DPDFNet-2 initial state"
+        );
+        ensure!(
+            native_seeds
+                .iter()
+                .zip(seeds)
+                .all(|(a, b)| (a - b).abs() <= 1e-6),
+            "Native DPDFNet-2 seeds differ from the ONNX export"
+        );
+        let model =
+            NonNull::new(unsafe { dpdfnet_create(MODEL_ID, weights.as_ptr(), weights.len()) })
+                .context("Create native DPDFNet-2 model")?;
+        Ok(Self {
+            model,
+            state_size: info.state_floats,
+        })
+    }
+
+    pub(super) fn run(
+        &mut self,
+        spectrum: &[f32; SPECTRUM_SIZE],
+        state: &[f32],
+        output: &mut [f32; SPECTRUM_SIZE],
+        next_state: &mut [f32],
+    ) -> Result<()> {
+        ensure!(
+            state.len() == self.state_size && next_state.len() == self.state_size,
+            "Invalid DPDFNet-2 state length"
+        );
+        // The buffers have the checked sizes and the mutable outputs cannot alias the inputs.
+        let status = unsafe {
+            dpdfnet_process(
+                self.model.as_ptr(),
+                spectrum.as_ptr(),
+                state.as_ptr(),
+                output.as_mut_ptr(),
+                next_state.as_mut_ptr(),
+            )
+        };
+        ensure!(status == 0, "Native DPDFNet-2 inference failed");
+        Ok(())
+    }
+}
+
+impl Drop for NativeModel {
+    fn drop(&mut self) {
+        // Creation transfers sole ownership of the context to this value.
+        unsafe { dpdfnet_destroy(self.model.as_ptr()) };
+    }
+}
+
+fn hash(bytes: &[u8]) -> String {
+    digest(&SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}

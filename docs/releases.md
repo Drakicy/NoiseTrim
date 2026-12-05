@@ -1,18 +1,18 @@
 # Releases
 
-Publish the Linux archive and Windows executable together under a shared tag such as `v1.1.3`. Keep the tag version in sync with `Cargo.toml` and build both packages from the same commit on `main`.
+Publish the Linux archive and Windows executable together under a shared tag such as `v1.1.4`. Keep the tag version in sync with `Cargo.toml` and build both packages from the same commit on `main`.
 
 ## Linux x86-64
 
-The package targets glibc 2.39 or newer, such as Ubuntu 24.04 or Debian 13. It needs a Linux desktop with OpenGL, ALSA, and PulseAudio or the PulseAudio compatibility service from PipeWire. NoiseTrim creates its own virtual microphone using that service.
+The package targets glibc 2.39 or newer, such as Ubuntu 24.04 or Debian 13. It needs a Linux desktop with OpenGL, ALSA, and PulseAudio or the PulseAudio compatibility service from PipeWire. NoiseTrim creates its own virtual microphone in PipeWire or through PulseAudio.
 
 Download the archive and checksum from the corresponding GitHub release. Run these commands in the directory containing both downloads.
 
 ```bash
-sha256sum -c noisetrim-1.1.3-linux-x86_64.tar.gz.sha256
-tar -xzf noisetrim-1.1.3-linux-x86_64.tar.gz
+sha256sum -c noisetrim-1.1.4-linux-x86_64.tar.gz.sha256
+tar -xzf noisetrim-1.1.4-linux-x86_64.tar.gz
 mkdir -p "$HOME/.local"
-cp -a noisetrim-1.1.3-linux-x86_64/. "$HOME/.local/"
+cp -a noisetrim-1.1.4-linux-x86_64/. "$HOME/.local/"
 "$HOME/.local/bin/noisetrim"
 ```
 
@@ -20,7 +20,7 @@ The application-menu entry runs `noisetrim` from `PATH`. Include `~/.local/bin` 
 
 Run **Prepare Linux release** from the repository's **Actions** tab to build, test, and attach the archive and checksum to the shared `v<version>` draft. Leave the source input blank to package the workflow commit. An existing draft must point to the same commit.
 
-To prepare the files locally, build and test on Ubuntu 24.04 with the Rust version in the [build workflow](../.github/workflows/ci.yml). Install `libasound2-dev`, `pkg-config`, and [cargo-about 0.9.3](https://github.com/EmbarkStudios/cargo-about/releases/tag/0.9.3) on the build machine. Run from the repository root.
+To prepare the files locally, build and test on Ubuntu 24.04 with the Rust version in the [build workflow](../.github/workflows/ci.yml). Install `libasound2-dev`, `libpipewire-0.3-dev`, `pkg-config`, and [cargo-about 0.9.3](https://github.com/EmbarkStudios/cargo-about/releases/tag/0.9.3) on the build machine. Run from the repository root.
 
 ```bash
 cargo fetch --locked

@@ -17,20 +17,22 @@ pub(super) struct PlaybackQueue {
 }
 
 impl PlaybackQueue {
-    pub(super) fn initial_target(rate: usize) -> usize {
-        rate / 40
-    }
-
-    pub(super) fn new(rate: usize, now: Instant) -> Self {
+    pub(super) fn new(rate: usize, period: Option<usize>, now: Instant) -> Self {
+        // A negotiated period only needs one processing hop of headroom.
+        let minimum = period.map_or(rate / 50, |period| (period + rate / 100).min(rate / 5));
         Self {
             rate,
-            minimum: rate / 50,
-            target: Self::initial_target(rate),
+            minimum,
+            target: period.map_or(rate / 40, |_| minimum),
             peak: 0,
             peak_until: now,
             reduce_at: now + REDUCTION_INTERVAL,
             last_underrun: None,
         }
+    }
+
+    pub(super) fn target(&self) -> usize {
+        self.target
     }
 
     pub(super) fn observe(&mut self, frames: usize, now: Instant) -> usize {
@@ -70,15 +72,59 @@ impl PlaybackQueue {
     }
 }
 
+/// Tracks audio whose playback slot has already been filled with silence.
+#[derive(Default)]
+pub(super) struct LateAudio {
+    pending: usize,
+    missed_periods: u8,
+}
+
+impl LateAudio {
+    pub(super) fn discard(&mut self, input: &mut rtrb::Consumer<f32>) {
+        let discard = self.pending.min(input.slots());
+        if let Ok(chunk) = input.read_chunk(discard) {
+            chunk.commit_all();
+            self.pending -= discard;
+        }
+    }
+
+    /// Consecutive misses can mean capture lost a whole period. In that case
+    /// start a new timeline once the queue has enough audio to resume.
+    pub(super) fn complete_period(&mut self, missing: usize) -> bool {
+        if missing == 0 {
+            self.missed_periods = 0;
+            return false;
+        }
+        self.pending += missing;
+        self.missed_periods += 1;
+        if self.missed_periods == 2 {
+            *self = Self::default();
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::resample::Drift;
 
     #[test]
+    fn a_short_shared_period_starts_with_one_hop_of_headroom() {
+        let start = Instant::now();
+        let mut queue = PlaybackQueue::new(48_000, Some(128), start);
+        assert_eq!(queue.target(), 608);
+        assert_eq!(queue.observe(128, start), 608);
+        assert_eq!(queue.observe(480, start), 960);
+        assert_eq!(queue.observe(128, start + Duration::from_secs(8)), 720);
+        assert_eq!(queue.observe(128, start + Duration::from_secs(12)), 608);
+    }
+
+    #[test]
     fn normal_callbacks_settle_to_twenty_ms_and_a_large_callback_expires() {
         let start = Instant::now();
-        let mut queue = PlaybackQueue::new(48_000, start);
+        let mut queue = PlaybackQueue::new(48_000, None, start);
         assert_eq!(queue.observe(480, start), 1_200);
         assert_eq!(queue.observe(480, start + Duration::from_secs(4)), 960);
         assert_eq!(queue.observe(1_440, start + Duration::from_secs(6)), 1_920);
@@ -91,7 +137,7 @@ mod tests {
     #[test]
     fn underruns_raise_the_target_until_playback_stabilizes() {
         let start = Instant::now();
-        let mut queue = PlaybackQueue::new(48_000, start);
+        let mut queue = PlaybackQueue::new(48_000, None, start);
         assert_eq!(queue.underrun(start), 1_680);
         assert_eq!(queue.observe(480, start + Duration::from_secs(9)), 1_680);
         assert_eq!(queue.observe(480, start + Duration::from_secs(10)), 1_440);
@@ -102,7 +148,7 @@ mod tests {
     #[test]
     fn repeated_underruns_raise_the_minimum_for_the_stream() {
         let start = Instant::now();
-        let mut queue = PlaybackQueue::new(48_000, start);
+        let mut queue = PlaybackQueue::new(48_000, None, start);
         for seconds in 0..45 {
             let now = start + Duration::from_secs(seconds);
             queue.observe(480, now);
@@ -118,10 +164,10 @@ mod tests {
         let rate = 48_000;
         let start = Instant::now();
         for ppm in [-350.0, 350.0] {
-            let mut buffer = PlaybackQueue::new(rate, start);
+            let mut buffer = PlaybackQueue::new(rate, None, start);
             let mut drift = Drift::new();
             let mut available = 0.0;
-            let mut target = PlaybackQueue::initial_target(rate);
+            let mut target = buffer.target();
             let mut primed = false;
             let mut underruns = 0;
             for hop in 0..7_000 {

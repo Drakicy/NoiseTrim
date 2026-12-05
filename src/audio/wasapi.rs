@@ -31,6 +31,9 @@ use windows_core::{
 
 use super::ListenerSignal;
 
+mod stream;
+pub(super) use stream::{AudioPriority, Direction, LowLatencyStream};
+
 struct ComApartment;
 
 impl ComApartment {
