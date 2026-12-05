@@ -5,9 +5,11 @@ NoiseTrim bundles Ceva's `dpdfnet2_48khz_hr.onnx` under the [Apache License 2.0]
 The ONNX file is unmodified. Its SHA-256 is `7f0575a5cec0ba4ffd8f8bd657e06d007e4ccdd955d76faab922b9d3291dc14b`.
 
 On Linux and Windows x64, NoiseTrim also embeds the Ceva DPDFNet-2 W7A8
-runtime from `optimized_inference/` at DPDFNet commit
-`afa8292f3b8083c3daadd06dbcfe4ff877dd3172`, as shipped in HushMic 1.0.0.
+runtime from DPDFNet commit `8f26a6edbd0199778c19af83ac91672b4ed48ed6`.
+[Pinned optimized runtime](https://github.com/ceva-ip/DPDFNet/tree/8f26a6edbd0199778c19af83ac91672b4ed48ed6/optimized_inference)
+
 `native/manifest.json` pins the ONNX export and the float32 weights.
 Linux uses fused assembly, with AVX-VNNI when the compiler and CPU support
-it. Windows uses the AVX2 intrinsics. The native dispatcher builds model 2.
+it. Windows uses the AVX2 intrinsics. NoiseTrim adapts the native dispatcher
+to build model 2 and keeps compiler compatibility changes for MSVC.
 The source and weights are covered by `native/LICENSE-Apache`.
