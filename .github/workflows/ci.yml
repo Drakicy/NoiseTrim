@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libpipewire-0.3-dev
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libpipewire-0.3-dev ffmpeg fonts-dejavu-core
       - name: Install Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
       - name: Format and lint
@@ -33,6 +33,8 @@ jobs:
         run: cargo +"$RUST_VERSION" test --release --locked -- --show-output
       - name: Generate before-and-after audio examples
         run: cargo +"$RUST_VERSION" test --release --locked --test stage_quality export_readme_audio_examples -- --ignored --exact
+      - name: Render before-and-after MP4s
+        run: bash scripts/export-audio-videos.sh
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: noisetrim-audio-examples
