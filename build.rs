@@ -93,7 +93,7 @@ fn build_native_dpdfnet(fused_assembly: bool) {
     let mut backend = base.clone();
     backend
         .flag(if msvc_flags { "/FI" } else { "-include" })
-        .flag(src.join("private/namespace2.h"))
+        .flag("namespace2.h")
         .define("DPDF_MODEL_SIZE", "2")
         .define("DPDF_X86_DISPATCH", None);
     let vnni = if fused_assembly {
