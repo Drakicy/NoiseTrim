@@ -610,6 +610,13 @@ static int qaffine_cm64_avx2(const dpdf_qmatrix *q,const float *x,const float *b
    {__m256i qi=_mm256_castps_si256(t7);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+7*64+c),p);}
   }
   for(int r=0;r<8;r+=4) for(int c=0;c<64;c+=16) {
+#ifdef _MSC_VER
+   /* Reuse the AVX2 intrinsics kernel because MSVC cannot assemble the loop below. */
+   __m256i sums[8];
+   qdot4pair(activation+r*64,q->packed+c*64,q->packed+(c+8)*64,64,sums);
+   __m256i s0=sums[0],s1=sums[1],s2=sums[2],s3=sums[3];
+   __m256i t0=sums[4],t1=sums[5],t2=sums[6],t3=sums[7];
+#else
    __m256i s0=_mm256_setzero_si256(),s1=s0,s2=s0,s3=s0,t0=s0,t1=s0,t2=s0,t3=s0;
    for(int j=0;j<64;j+=4) {
     __m256i w0=_mm256_loadu_si256((const __m256i *)(q->packed+c*64+j*8));
@@ -673,6 +680,7 @@ static int qaffine_cm64_avx2(const dpdf_qmatrix *q,const float *x,const float *b
       : "ymm14","ymm15","memory");
 #endif
    }
+#endif
    {
     __m256i weight_sum=_mm256_loadu_si256((const __m256i *)(q->sum+c+0));
     __m256 weight_scale=_mm256_loadu_ps(q->scale+c+0),bias8=_mm256_loadu_ps(bias+c+0);
