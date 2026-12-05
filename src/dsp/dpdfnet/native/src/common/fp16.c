@@ -6,7 +6,11 @@ void dpdf_pack_fp16(const float *w, uint16_t *out, size_t count) {
     size_t i=0;
     for (; i+7<count; i+=8)
         _mm_storeu_si128((__m128i *)(out+i),_mm256_cvtps_ph(_mm256_loadu_ps(w+i),_MM_FROUND_TO_NEAREST_INT|_MM_FROUND_NO_EXC));
-    for (; i<count; ++i) out[i]=(uint16_t)_cvtss_sh(w[i],_MM_FROUND_TO_NEAREST_INT|_MM_FROUND_NO_EXC);
+    /* Use the vector F16C intrinsic for the tail so the conversion also builds with MSVC. */
+    for (; i<count; ++i) {
+        __m128i half = _mm_cvtps_ph(_mm_set_ss(w[i]), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        out[i] = (uint16_t)_mm_cvtsi128_si32(half);
+    }
 }
 static inline __m256 load8(const uint16_t *p) {
     return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)p));
