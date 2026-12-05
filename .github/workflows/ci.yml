@@ -31,6 +31,13 @@ jobs:
           cargo +"$RUST_VERSION" clippy --release --locked --all-targets -- -D warnings
       - name: Test with paired audio fixtures
         run: cargo +"$RUST_VERSION" test --release --locked -- --show-output
+      - name: Generate before-and-after audio examples
+        run: cargo +"$RUST_VERSION" test --release --locked --test stage_quality export_readme_audio_examples -- --ignored --exact
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: noisetrim-audio-examples
+          path: target/audio-examples/
+          if-no-files-found: error
       - name: Build
         run: cargo +"$RUST_VERSION" build --release --locked
 

@@ -1,4 +1,8 @@
-use std::{f32::consts::TAU, path::Path};
+use std::{
+    f32::consts::TAU,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use noisetrim::dsp::{HOP, Params, Pipeline, RATE};
 
@@ -66,11 +70,15 @@ impl SpeechPair {
     }
 }
 
-fn wav(variant: &str, name: &str) -> Vec<f32> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+fn fixture(variant: &str, name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/voicebank")
         .join(variant)
-        .join(format!("{name}.wav"));
+        .join(format!("{name}.wav"))
+}
+
+fn wav(variant: &str, name: &str) -> Vec<f32> {
+    let path = fixture(variant, name);
     let reader = hound::WavReader::open(&path)
         .unwrap_or_else(|error| panic!("Could not read {}: {error}", path.display()));
     let spec = reader.spec();
@@ -103,6 +111,43 @@ fn run(input: &[f32], params: Params) -> Vec<f32> {
     let output = &output[delay..delay + input.len()];
     assert!(output.iter().all(|sample| sample.is_finite()));
     output.to_vec()
+}
+
+#[test]
+#[ignore = "writes the README listening examples"]
+fn export_readme_audio_examples() {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let destination = project.join("target/audio-examples");
+    fs::create_dir_all(&destination).unwrap();
+    fs::copy(
+        project.join("tests/fixtures/SOURCES.md"),
+        destination.join("SOURCES.md"),
+    )
+    .unwrap();
+
+    let spec = hound::WavSpec {
+        sample_rate: RATE as u32,
+        channels: 1,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    for name in ["p257_003", "p232_010", "p232_019"] {
+        fs::copy(
+            fixture("noisy", name),
+            destination.join(format!("{name}-before.wav")),
+        )
+        .unwrap();
+
+        let output = run(&wav("noisy", name), Params::default());
+        let path = destination.join(format!("{name}-after.wav"));
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for sample in output {
+            writer
+                .write_sample((sample * 32768.0).round() as i16)
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+    }
 }
 
 fn energy(samples: &[f32]) -> f64 {

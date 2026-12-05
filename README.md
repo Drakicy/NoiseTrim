@@ -70,6 +70,35 @@ With PipeWire, NoiseTrim captures and exposes its virtual microphone directly in
 
 On Windows, NoiseTrim requests the shortest shared WASAPI period on compatible 48 kHz float devices and uses a 20 ms endpoint buffer on the standard shared path. CPAL handles other formats and endpoints. Playback starts with one device period plus 10 ms of processing headroom when the period is known. The queue compensates for drift between the two devices, and missed playback slots are filled with silence. After consecutive misses, it rebuilds a small buffer before resuming.
 
+## Audio examples
+
+These recordings come from NoiseTrim's paired speech tests. The processed clips use the default settings, with all three stages on and input and output gain at 0 dB. The processing delay is trimmed so each pair has the same duration.
+
+| Background | Dataset SNR | Original | Processed |
+| --- | ---: | --- | --- |
+| Bus | 7.5 dB | [Before](tests/fixtures/voicebank/noisy/p257_003.wav) | [After](docs/audio/p257_003-after.wav) |
+| Café | 2.5 dB | [Before](tests/fixtures/voicebank/noisy/p232_010.wav) | [After](docs/audio/p232_010-after.wav) |
+| Office | 2.5 dB | [Before](tests/fixtures/voicebank/noisy/p232_019.wav) | [After](docs/audio/p232_019-after.wav) |
+
+The recordings are from Cassia Valentini-Botinhao's noisy speech database and are licensed under CC BY 4.0. [Recording sources and license](tests/fixtures/SOURCES.md)
+
+The Linux CI job publishes fresh pairs as the `noisetrim-audio-examples` artifact. To generate them locally in `target/audio-examples/`, run
+
+```sh
+cargo test --release --locked --test stage_quality export_readme_audio_examples -- --ignored --exact
+```
+
+## Linux benchmark
+
+NoiseTrim 1.1.5 ran in the tray on an AMD EPYC 9V74 VM with Debian 13 and PipeWire 1.4.2. The test replayed all ten noisy speech fixtures twice per setting at 48 kHz mono with a 10 ms PipeWire quantum. The low-cut filter and noise reduction were on for both settings. [Tested release](https://github.com/Drakicy/NoiseTrim/releases/tag/v1.1.5)
+
+| Voice isolation | Median latency | Observed latency range | Average CPU usage |
+| --- | ---: | ---: | ---: |
+| Off | 62.9 ms | 61.9–63.9 ms | 7.7% |
+| On (default) | 91.3 ms | 78.6–98.6 ms | 9.0% |
+
+Latency was measured by matching speech from the virtual input to the NoiseTrim virtual microphone output. The range covers 20 matched clips per setting. CPU usage is for the NoiseTrim process, where 100% is one logical CPU. Results vary with hardware, audio devices, and buffer settings.
+
 ## App settings
 
 - **Start with the system** starts NoiseTrim in the system tray when you sign in. If the tray is unavailable, NoiseTrim opens its window.
