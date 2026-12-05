@@ -198,7 +198,7 @@ fn voice_gate_opens_on_one_frame_holds_and_fades() {
     let release_samples = RATE * 64 / 1_000;
     let threshold = 0.6;
     let close_frames = Params::default().close_frames;
-    assert_eq!(close_frames, 4);
+    assert_eq!(close_frames, 6);
     let mut gate = Gate::default();
     assert_eq!(gate.next_gain(true), 0.0);
     gate.update(0.59, 0.0, threshold, close_frames);
@@ -215,7 +215,8 @@ fn voice_gate_opens_on_one_frame_holds_and_fades() {
         assert!((gate.next_gain(true) - expected).abs() < 1e-4);
     }
     // A score between the two thresholds resets a pending closure.
-    for probability in [0.44, 0.44, 0.44, 0.50, 0.44, 0.44, 0.44] {
+    let low_scores = std::iter::repeat_n(0.44, (close_frames - 1) as usize);
+    for probability in low_scores.clone().chain([0.50]).chain(low_scores) {
         gate.update(probability, 0.0, threshold, close_frames);
         for _ in 0..frame_samples {
             assert_eq!(gate.next_gain(true), 1.0);
