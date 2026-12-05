@@ -4,6 +4,25 @@ NoiseTrim is a real-time microphone noise reduction app for Windows and Linux. I
 
 ![NoiseTrim processing audio with live input and output graphs](docs/images/noisetrim.png)
 
+## Audio examples
+
+These recordings come from NoiseTrim's paired speech tests. The processed clips use the default settings, with all three stages on and input and output gain at 0 dB. The processing delay is trimmed so each pair has the same duration.
+
+| Background | Dataset SNR | Comparison | Original WAV | Processed WAV |
+| --- | ---: | --- | --- | --- |
+| Bus | 7.5 dB | [Before and after](docs/audio/bus-before-after.mp4) | [Before](tests/fixtures/voicebank/noisy/p257_003.wav) | [After](docs/audio/p257_003-after.wav) |
+| Café | 2.5 dB | [Before and after](docs/audio/cafe-before-after.mp4) | [Before](tests/fixtures/voicebank/noisy/p232_010.wav) | [After](docs/audio/p232_010-after.wav) |
+| Office | 2.5 dB | [Before and after](docs/audio/office-before-after.mp4) | [Before](tests/fixtures/voicebank/noisy/p232_019.wav) | [After](docs/audio/p232_019-after.wav) |
+
+The recordings are from Cassia Valentini-Botinhao's noisy speech database and are licensed under CC BY 4.0. [Recording sources and license](tests/fixtures/SOURCES.md)
+
+The Linux CI job publishes the WAV pairs and MP4 comparisons in the `noisetrim-audio-examples` artifact. Each MP4 plays the original clip followed by the processed clip. To regenerate the examples locally with FFmpeg and the DejaVu Sans fonts installed, run
+
+```sh
+cargo test --release --locked --test stage_quality export_readme_audio_examples -- --ignored --exact
+bash scripts/export-audio-videos.sh
+```
+
 ## Linux benchmark
 
 NoiseTrim 1.1.5 ran in the tray on an AMD EPYC 9V74 VM with Debian 13 and PipeWire 1.4.2. The test replayed all ten noisy speech fixtures twice per setting at 48 kHz mono with a 10 ms PipeWire quantum. The low-cut filter and noise reduction were on for both settings. [Tested release](https://github.com/Drakicy/NoiseTrim/releases/tag/v1.1.5)
@@ -80,25 +99,6 @@ On Linux and Windows x64, DPDFNet-2 uses Ceva's bundled W7A8 kernels on CPUs wit
 With PipeWire, NoiseTrim captures and exposes its virtual microphone directly in the same graph with a requested 10 ms quantum. Processing runs on a separate worker. The render queue starts with two 10 ms hops of lead at that quantum, fills a missed deadline with silence and discards late audio. PulseAudio routing remains available.
 
 On Windows, NoiseTrim requests the shortest shared WASAPI period on compatible 48 kHz float devices and uses a 20 ms endpoint buffer on the standard shared path. CPAL handles other formats and endpoints. Playback starts with one device period plus 10 ms of processing headroom when the period is known. The queue compensates for drift between the two devices, and missed playback slots are filled with silence. After consecutive misses, it rebuilds a small buffer before resuming.
-
-## Audio examples
-
-These recordings come from NoiseTrim's paired speech tests. The processed clips use the default settings, with all three stages on and input and output gain at 0 dB. The processing delay is trimmed so each pair has the same duration.
-
-| Background | Dataset SNR | Comparison | Original WAV | Processed WAV |
-| --- | ---: | --- | --- | --- |
-| Bus | 7.5 dB | [Before and after](docs/audio/bus-before-after.mp4) | [Before](tests/fixtures/voicebank/noisy/p257_003.wav) | [After](docs/audio/p257_003-after.wav) |
-| Café | 2.5 dB | [Before and after](docs/audio/cafe-before-after.mp4) | [Before](tests/fixtures/voicebank/noisy/p232_010.wav) | [After](docs/audio/p232_010-after.wav) |
-| Office | 2.5 dB | [Before and after](docs/audio/office-before-after.mp4) | [Before](tests/fixtures/voicebank/noisy/p232_019.wav) | [After](docs/audio/p232_019-after.wav) |
-
-The recordings are from Cassia Valentini-Botinhao's noisy speech database and are licensed under CC BY 4.0. [Recording sources and license](tests/fixtures/SOURCES.md)
-
-The Linux CI job publishes the WAV pairs and MP4 comparisons in the `noisetrim-audio-examples` artifact. Each MP4 plays the original clip followed by the processed clip. To regenerate the examples locally with FFmpeg and the DejaVu Sans fonts installed, run
-
-```sh
-cargo test --release --locked --test stage_quality export_readme_audio_examples -- --ignored --exact
-bash scripts/export-audio-videos.sh
-```
 
 ## App settings
 
