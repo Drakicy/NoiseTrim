@@ -20,44 +20,44 @@ struct SpeechPair {
 // Mark the first speech sound using the clean variant for both tracks.
 const PAIRS: [SpeechPair; 10] = [
     SpeechPair {
-        name: "p232_001",
-        onset_ms: 595,
-    },
-    SpeechPair {
-        name: "p257_003",
-        onset_ms: 485,
-    },
-    SpeechPair {
-        name: "p232_010",
-        onset_ms: 600,
-    },
-    SpeechPair {
-        name: "p257_007",
-        onset_ms: 590,
-    },
-    SpeechPair {
-        name: "p232_013",
-        onset_ms: 575,
-    },
-    SpeechPair {
-        name: "p257_013",
-        onset_ms: 550,
-    },
-    SpeechPair {
-        name: "p232_019",
+        name: "p232_005",
         onset_ms: 585,
     },
     SpeechPair {
-        name: "p257_015",
+        name: "p232_014",
+        onset_ms: 570,
+    },
+    SpeechPair {
+        name: "p257_009",
+        onset_ms: 590,
+    },
+    SpeechPair {
+        name: "p257_017",
         onset_ms: 600,
     },
     SpeechPair {
-        name: "p232_021",
+        name: "p257_022",
+        onset_ms: 590,
+    },
+    SpeechPair {
+        name: "p226_004",
+        onset_ms: 595,
+    },
+    SpeechPair {
+        name: "p226_008",
         onset_ms: 605,
     },
     SpeechPair {
-        name: "p257_018",
+        name: "p226_042",
+        onset_ms: 600,
+    },
+    SpeechPair {
+        name: "p236_028",
         onset_ms: 595,
+    },
+    SpeechPair {
+        name: "p236_040",
+        onset_ms: 510,
     },
 ];
 
@@ -131,7 +131,7 @@ fn export_readme_audio_examples() {
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    for name in ["p257_003", "p232_010", "p232_019"] {
+    for name in ["p232_005", "p226_008", "p226_042"] {
         fs::copy(
             fixture("noisy", name),
             destination.join(format!("{name}-before.wav")),
@@ -192,7 +192,7 @@ fn low_cut_rejects_rumble_and_preserves_speech() {
         high_pass: true,
         ..bypass()
     };
-    let voice = wav("clean", "p232_010");
+    let voice = wav("clean", "p232_005");
     let rumble: Vec<_> = (0..voice.len())
         .map(|i| 0.1 * (TAU * 30.0 * i as f32 / RATE as f32).sin())
         .collect();

@@ -24,7 +24,7 @@ while read -r fixture name title; do
         -map '[video]' -map '[audio]' -c:v libx264 -threads:v 2 -preset fast -crf 21 \
         -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart "$audio_dir/$name-before-after.mp4"
 done <<'RECORDINGS'
-p257_003 bus Bus
-p232_010 cafe Café
-p232_019 office Office
+p232_005 bus Bus
+p226_008 cafeteria Cafeteria
+p226_042 traffic Traffic
 RECORDINGS

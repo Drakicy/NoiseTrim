@@ -17,7 +17,7 @@ pub(super) const FRAME_SAMPLES: usize = CHUNK * STRIDE;
 pub(super) const ATTACK_SAMPLES: usize = RATE * 8 / 1_000;
 const CONTEXT: usize = 64;
 const TAPS: usize = 63;
-const RELEASE_SAMPLES: usize = RATE * 64 / 1_000;
+const RELEASE_SAMPLES: usize = RATE * 16 / 1_000;
 const FULL_GAIN: usize = ATTACK_SAMPLES * RELEASE_SAMPLES;
 const TARGET_RMS: f32 = 0.025_119; // −32 dBFS
 const POWER_DECAY_PER_CHUNK: f32 = 0.956_75; // 6 dB/s at one 32 ms chunk per decision
@@ -146,8 +146,14 @@ pub struct Gate {
     open: bool,
     quiet_frames: u32,
     opening_wait: usize,
+    closing_wait: usize,
     buffered_speech: usize,
     gain: usize,
+}
+
+fn speech_padding_samples(score: f32, threshold: f32, hysteresis: f32) -> usize {
+    let fraction = (1.0 - (threshold - score) / hysteresis).clamp(0.0, 1.0);
+    (FRAME_SAMPLES as f32 * fraction).round() as usize
 }
 
 impl Gate {
@@ -159,22 +165,26 @@ impl Gate {
         close_frames: u32,
     ) {
         let close_threshold = (threshold - 0.15).max(0.01);
-        let active_threshold = if self.open {
+        let hysteresis = threshold - close_threshold;
+        let active_threshold = if self.open || self.closing_wait != 0 {
             close_threshold
         } else {
             threshold
         };
         if probability >= active_threshold {
-            if !self.open && self.buffered_speech == 0 {
-                let lead = ((previous_probability - close_threshold)
-                    / (threshold - close_threshold))
-                    .clamp(0.0, 1.0);
-                self.opening_wait = ((1.0 - lead) * FRAME_SAMPLES as f32).round() as usize;
+            if !self.open && self.buffered_speech == 0 && self.closing_wait == 0 {
+                let lead_in = speech_padding_samples(previous_probability, threshold, hysteresis);
+                self.opening_wait = FRAME_SAMPLES - lead_in;
             }
             self.open = true;
             self.quiet_frames = 0;
+            self.closing_wait = 0;
             self.buffered_speech = DELAY_SAMPLES;
         } else if self.open {
+            if self.quiet_frames == 0 {
+                self.closing_wait =
+                    speech_padding_samples(probability, close_threshold, hysteresis);
+            }
             self.quiet_frames += 1;
             if self.quiet_frames >= close_frames {
                 self.open = false;
@@ -189,8 +199,10 @@ impl Gate {
 
     pub fn next_gain(&mut self, enabled: bool) -> f32 {
         // A short hold can expire while an accepted speech frame is still buffered.
-        let open = !enabled || ((self.open || self.buffered_speech != 0) && self.opening_wait == 0);
+        let holding = self.open || self.buffered_speech != 0;
+        let open = !enabled || ((holding || self.closing_wait != 0) && self.opening_wait == 0);
         self.opening_wait = self.opening_wait.saturating_sub(1);
+        self.closing_wait = self.closing_wait.saturating_sub(usize::from(!holding));
         self.buffered_speech = self.buffered_speech.saturating_sub(1);
         // Integer steps reach unity and silence exactly, including after a reversal.
         self.gain = if open {
@@ -205,6 +217,7 @@ impl Gate {
         self.quiet_frames = 0;
         self.open = false;
         self.opening_wait = 0;
+        self.closing_wait = 0;
         self.buffered_speech = 0;
     }
 }

@@ -195,7 +195,7 @@ fn silero_decimator_preserves_voice_and_rejects_high_frequencies() {
 fn voice_gate_opens_on_one_frame_holds_and_fades() {
     let frame_samples = RATE * 32 / 1_000;
     let attack_samples = RATE * 8 / 1_000;
-    let release_samples = RATE * 64 / 1_000;
+    let release_samples = RATE * 16 / 1_000;
     let threshold = 0.6;
     let close_frames = Params::default().close_frames;
     assert_eq!(close_frames, 6);
@@ -215,15 +215,20 @@ fn voice_gate_opens_on_one_frame_holds_and_fades() {
         assert!((gate.next_gain(true) - expected).abs() < 1e-4);
     }
     // A score between the two thresholds resets a pending closure.
-    let low_scores = std::iter::repeat_n(0.44, (close_frames - 1) as usize);
-    for probability in low_scores.clone().chain([0.50]).chain(low_scores) {
+    let first_pause = std::iter::repeat_n(0.44, (close_frames - 1) as usize);
+    let second_pause = std::iter::repeat_n(0.30, (close_frames - 2) as usize);
+    for probability in first_pause.chain([0.50, 0.375]).chain(second_pause) {
         gate.update(probability, 0.0, threshold, close_frames);
         for _ in 0..frame_samples {
             assert_eq!(gate.next_gain(true), 1.0);
         }
     }
 
-    gate.update(0.44, 0.44, threshold, close_frames);
+    gate.update(0.30, 0.30, threshold, close_frames);
+    // At 37.5% the first quiet score schedules a half-frame wait after the hold.
+    for _ in 0..frame_samples / 2 {
+        assert_eq!(gate.next_gain(true), 1.0);
+    }
     for index in 1..=release_samples {
         let expected = 1.0 - index as f32 / release_samples as f32;
         assert!((gate.next_gain(true) - expected).abs() < 1e-4);
@@ -238,10 +243,10 @@ fn voice_gate_opens_on_one_frame_holds_and_fades() {
     for _ in 0..DELAY_SAMPLES {
         gate.next_gain(true);
     }
-    gate.update(0.44, 0.8, threshold, close_frames);
+    gate.update(0.30, 0.8, threshold, close_frames);
     assert_eq!(gate.next_gain(true), 1.0);
     // Lowering speech hold applies to the low-confidence streak in progress.
-    gate.update(0.44, 0.44, threshold, 1);
+    gate.update(0.30, 0.30, threshold, 1);
     assert!(gate.next_gain(true) < 1.0);
 }
 
@@ -253,7 +258,9 @@ fn voice_gate_uses_buffered_lead_in_and_plays_one_frame_with_minimum_hold() {
         (0.25, frame_samples),
         (0.45, frame_samples),
         (0.50, 1_024),
+        (0.525, frame_samples / 2),
         (0.55, 512),
+        (0.60, 0),
     ] {
         let mut gate = Gate::default();
         gate.update(0.60, previous, 0.60, 1);
@@ -269,6 +276,38 @@ fn voice_gate_uses_buffered_lead_in_and_plays_one_frame_with_minimum_hold() {
             assert!((gate.next_gain(true) - expected).abs() < 1e-4);
         }
         assert!(gate.next_gain(true) < 1.0);
+    }
+}
+
+#[test]
+fn voice_gate_waits_after_buffered_speech_and_cancels_the_wait_on_recovery() {
+    let frame_samples = RATE * 32 / 1_000;
+    let attack_samples = RATE * 8 / 1_000;
+    let mut gate = Gate::default();
+    gate.update(0.8, 0.8, 0.6, 1);
+    for _ in 0..attack_samples {
+        gate.next_gain(true);
+    }
+    for _ in attack_samples..frame_samples {
+        assert_eq!(gate.next_gain(true), 1.0);
+    }
+
+    for (first_quiet, tail_samples) in [(0.30, 0), (0.375, frame_samples / 2), (0.44, 1_434)] {
+        let mut quiet = gate.clone();
+        quiet.update(first_quiet, 0.8, 0.6, 1);
+        for _ in frame_samples..DELAY_SAMPLES + tail_samples {
+            assert_eq!(quiet.next_gain(true), 1.0);
+        }
+        assert!(quiet.next_gain(true) < 1.0);
+    }
+
+    gate.update(0.375, 0.8, 0.6, 1);
+    for _ in frame_samples..DELAY_SAMPLES + frame_samples / 4 {
+        assert_eq!(gate.next_gain(true), 1.0);
+    }
+    gate.update(0.50, 0.375, 0.6, 1);
+    for _ in 0..frame_samples {
+        assert_eq!(gate.next_gain(true), 1.0);
     }
 }
 
