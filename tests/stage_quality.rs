@@ -251,46 +251,73 @@ fn noise_reduction_improves_the_paired_recordings() {
 }
 
 #[test]
-fn voice_gate_passes_speech_and_attenuates_pauses() {
-    let params = Params {
-        gate: true,
-        ..bypass()
-    };
-    let mut passed = 0;
+fn silence_gate_preserves_speech_starts_at_the_default_threshold() {
+    let dry = Params::default();
+    assert!(!dry.gate);
+    assert_eq!(dry.gate_threshold_dbfs, -85);
+    let gated = Params { gate: true, ..dry };
+    let mut silent_pauses = [0; 2];
     for pair in &PAIRS {
         let (clean, noisy) = pair.audio();
         let trim = pair.onset_ms * SAMPLES_PER_MS - LEAD_IN;
         let (clean, noisy) = (&clean[trim..], &noisy[trim..]);
-        let gain = (QUIET_SPEECH_RMS / (energy(clean) / clean.len() as f64).sqrt()) as f32;
+        let quiet_gain = (QUIET_SPEECH_RMS / (energy(clean) / clean.len() as f64).sqrt()) as f32;
         let scale = speech_scale(noisy, clean) as f32;
-        let mut input: Vec<_> = noisy.iter().map(|sample| sample * gain).collect();
-        // Play the paired background during a pause, then repeat the speech.
-        input.extend((0..PAUSE).map(|index| {
-            let index = index % noisy.len();
-            (noisy[index] - scale * clean[index]) * gain
-        }));
-        let resume = input.len();
-        input.extend(noisy.iter().map(|sample| sample * gain));
-        let output = run(&input, params);
+        for (index, (condition, gain)) in [("original", 1.0), ("quiet", quiet_gain)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut input: Vec<_> = noisy.iter().map(|sample| sample * gain).collect();
+            input.extend((0..PAUSE).map(|index| {
+                let index = index % noisy.len();
+                (noisy[index] - scale * clean[index]) * gain
+            }));
+            let resume = input.len();
+            input.extend(noisy.iter().map(|sample| sample * gain));
+            let before = run(&input, dry);
+            let after = run(&input, gated);
 
-        let input_speech = speech_scale(&input[resume..], clean);
-        let output_speech = speech_scale(&output[resume..], clean);
-        let speech_db = db_ratio(output_speech.powi(2), input_speech.powi(2));
-        let pause = resume - RATE..resume;
-        let pause_db = db_ratio(energy(&output[pause.clone()]), energy(&input[pause]));
-        eprintln!(
-            "{}: speech {speech_db:+.1} dB, pause {pause_db:+.1} dB relative to bypass",
-            pair.name
-        );
-        passed += usize::from(speech_db.is_finite() && pause_db < 0.0 && pause_db < speech_db);
+            let start = resume + LEAD_IN..resume + 2 * LEAD_IN;
+            let reference = &clean[LEAD_IN..2 * LEAD_IN];
+            // Weight the gate's measured gain by the clean speech in the first 100 ms.
+            let onset_power: f64 = before[start.clone()]
+                .iter()
+                .zip(&after[start])
+                .zip(reference)
+                .map(|((&x, &y), &voice)| {
+                    let gain = if x.abs() > 1e-10 { y / x } else { 1.0 };
+                    (f64::from(voice) * f64::from(gain)).powi(2)
+                })
+                .sum();
+            let onset_db = db_ratio(onset_power, energy(reference));
+            let pause = resume - 1_800 * SAMPLES_PER_MS..resume - 300 * SAMPLES_PER_MS;
+            let before_pause = energy(&before[pause.clone()]);
+            let after_pause = energy(&after[pause]);
+            let pause_db = db_ratio(after_pause, before_pause);
+            eprintln!(
+                "{} ({condition}): onset {onset_db:+.2} dB, pause {pause_db:+.1} dB",
+                pair.name
+            );
+            assert!(
+                onset_db >= -1.0,
+                "{} ({condition}): clipped speech onset",
+                pair.name
+            );
+            assert!(
+                after_pause <= before_pause,
+                "{} ({condition}): pause grew louder",
+                pair.name
+            );
+            silent_pauses[index] += usize::from(after_pause == 0.0);
+        }
     }
     eprintln!(
-        "Voice isolation passed speech and reduced pauses on {passed}/{} recordings",
+        "Silent pauses at original and quiet levels: {silent_pauses:?}/{}",
         PAIRS.len()
     );
     assert!(
-        passed >= MIN_PASSING_PAIRS,
-        "Voice isolation worked on only {passed}/{} recordings",
-        PAIRS.len()
+        silent_pauses
+            .iter()
+            .all(|&count| count >= MIN_PASSING_PAIRS)
     );
 }

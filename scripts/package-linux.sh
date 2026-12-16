@@ -22,7 +22,6 @@ install -Dm755 "$binary" "$package/bin/noisetrim"
 install -Dm644 assets/noisetrim.desktop "$package/share/applications/noisetrim.desktop"
 install -Dm644 assets/noisetrim.png "$package/share/icons/hicolor/256x256/apps/noisetrim.png"
 install -Dm644 LICENSE "$licenses/NoiseTrim-MIT.txt"
-install -Dm644 src/dsp/silero/LICENSE-MIT "$licenses/Silero-MIT.txt"
 install -Dm644 src/dsp/dpdfnet/LICENSE-Apache "$licenses/DPDFNet-Apache-2.0.txt"
 install -Dm644 src/dsp/dpdfnet/SOURCE.md "$licenses/DPDFNet-source.md"
 cargo about generate --fail --offline --locked --target x86_64-unknown-linux-gnu \

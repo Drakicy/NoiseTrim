@@ -248,8 +248,7 @@ struct Controls {
     flags: AtomicU32,
     cutoff: AtomicU32,
     attenuation: AtomicI32,
-    threshold: AtomicU32,
-    close_frames: AtomicU32,
+    gate_threshold_dbfs: AtomicI32,
     output_gain_db: AtomicI32,
 }
 
@@ -260,8 +259,7 @@ impl Controls {
             flags: AtomicU32::new(0),
             cutoff: AtomicU32::new(0),
             attenuation: AtomicI32::new(0),
-            threshold: AtomicU32::new(0),
-            close_frames: AtomicU32::new(0),
+            gate_threshold_dbfs: AtomicI32::new(0),
             output_gain_db: AtomicI32::new(0),
         };
         controls.store(params);
@@ -278,8 +276,8 @@ impl Controls {
         );
         self.cutoff.store(params.cutoff.to_bits(), Relaxed);
         self.attenuation.store(params.attenuation, Relaxed);
-        self.threshold.store(params.threshold.to_bits(), Relaxed);
-        self.close_frames.store(params.close_frames, Relaxed);
+        self.gate_threshold_dbfs
+            .store(params.gate_threshold_dbfs, Relaxed);
         self.output_gain_db.store(params.output_gain_db, Relaxed);
     }
 
@@ -292,8 +290,7 @@ impl Controls {
             gate: flags & 4 != 0,
             cutoff: f32::from_bits(self.cutoff.load(Relaxed)),
             attenuation: self.attenuation.load(Relaxed),
-            threshold: f32::from_bits(self.threshold.load(Relaxed)),
-            close_frames: self.close_frames.load(Relaxed),
+            gate_threshold_dbfs: self.gate_threshold_dbfs.load(Relaxed),
             output_gain_db: self.output_gain_db.load(Relaxed),
         }
     }
@@ -671,12 +668,6 @@ impl Worker {
             }
 
             if let Some(streams) = &mut active {
-                if streams.capture.pipeline.needs_gate_buffer(params.gate) {
-                    // Reopen the streams to prime lookahead before applying the gate.
-                    active = None;
-                    check_at = Instant::now();
-                    continue;
-                }
                 let processed = streams.check(&self.meters, now).and_then(|()| {
                     streams
                         .capture

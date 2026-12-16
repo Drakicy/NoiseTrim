@@ -1,26 +1,22 @@
 pub mod butterworth;
 mod dpdfnet;
-pub mod silero;
+mod silence_gate;
 
 use anyhow::Result;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use self::{
-    butterworth::HighPass,
-    silero::{
-        ATTACK_SAMPLES, CHUNK, DEFAULT_CLOSE_FRAMES, Decimator, Detector, FRAME_SAMPLES, Gate,
-        MAX_CLOSE_FRAMES, MIN_CLOSE_FRAMES,
-    },
-};
+use self::{butterworth::HighPass, silence_gate::SilenceGate};
 
 pub const RATE: usize = 48_000;
 pub const HOP: usize = 480;
-pub const DELAY_SAMPLES: usize = 2 * FRAME_SAMPLES + ATTACK_SAMPLES;
-pub const FLOOR_DB: f32 = -72.0;
+pub const DELAY_SAMPLES: usize = dpdfnet::DELAY_HOPS * HOP;
+pub const FLOOR_DB: f32 = -100.0;
 pub const FULL_ATTENUATION_DB: i32 = 100;
 pub const MIN_GAIN_DB: i32 = -24;
 pub const MAX_GAIN_DB: i32 = 24;
-const DENOISER_DELAY_SAMPLES: usize = dpdfnet::DELAY_HOPS * HOP;
+pub const DEFAULT_GATE_THRESHOLD_DBFS: i32 = -85;
+pub const MIN_GATE_THRESHOLD_DBFS: i32 = -100;
+pub const MAX_GATE_THRESHOLD_DBFS: i32 = -30;
 const DENOISER_RESTART_HOPS: usize = 12;
 pub type Frame = [f32; HOP];
 
@@ -34,8 +30,7 @@ pub struct Params {
     #[serde(deserialize_with = "deserialize_decibels::<_, FULL_ATTENUATION_DB>")]
     pub attenuation: i32,
     pub gate: bool,
-    pub threshold: f32,
-    pub close_frames: u32,
+    pub gate_threshold_dbfs: i32,
     #[serde(deserialize_with = "deserialize_decibels::<_, 0>")]
     pub output_gain_db: i32,
 }
@@ -48,9 +43,8 @@ impl Default for Params {
             cutoff: 80.0,
             denoise: true,
             attenuation: FULL_ATTENUATION_DB,
-            gate: true,
-            threshold: 0.60,
-            close_frames: DEFAULT_CLOSE_FRAMES,
+            gate: false,
+            gate_threshold_dbfs: DEFAULT_GATE_THRESHOLD_DBFS,
             output_gain_db: 0,
         }
     }
@@ -62,8 +56,9 @@ impl Params {
         self.input_gain_db = self.input_gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
         self.cutoff = finite_or(self.cutoff, defaults.cutoff).clamp(40.0, 200.0);
         self.attenuation = self.attenuation.clamp(0, FULL_ATTENUATION_DB);
-        self.threshold = finite_or(self.threshold, defaults.threshold).clamp(0.20, 0.85);
-        self.close_frames = self.close_frames.clamp(MIN_CLOSE_FRAMES, MAX_CLOSE_FRAMES);
+        self.gate_threshold_dbfs = self
+            .gate_threshold_dbfs
+            .clamp(MIN_GATE_THRESHOLD_DBFS, MAX_GATE_THRESHOLD_DBFS);
         self.output_gain_db = self.output_gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
         self
     }
@@ -94,24 +89,26 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
 pub struct Levels {
     /// Input/output RMS for each stage, in dBFS.
     pub stages: [[f32; 2]; 3],
-    pub probability: Option<f32>,
 }
 
 impl Default for Levels {
     fn default() -> Self {
         Self {
             stages: [[FLOOR_DB; 2]; 3],
-            probability: None,
         }
     }
 }
 
 pub fn rms(samples: &[f32]) -> f32 {
-    db_from_power(samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32)
+    db_from_power(mean_power(samples))
+}
+
+fn mean_power(samples: &[f32]) -> f32 {
+    samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32
 }
 
 pub fn db_from_power(power: f32) -> f32 {
-    (10.0 * power.max(1e-10).log10()).clamp(FLOOR_DB, 0.0)
+    (10.0 * power.max(f32::MIN_POSITIVE).log10()).clamp(FLOOR_DB, 0.0)
 }
 
 #[derive(Clone)]
@@ -183,14 +180,7 @@ pub struct Pipeline {
     denoiser: Box<dpdfnet::Denoiser>,
     denoiser_mix: f32,
     denoiser_warmup: usize,
-    vad_delay: Option<Delay>,
-    detector: Detector,
-    decimator: Decimator,
-    vad_buffer: [f32; CHUNK],
-    vad_fill: usize,
-    last_probability: Option<f32>,
-    gate: Gate,
-    gate_was_enabled: bool,
+    gate: SilenceGate,
     output_gain: Gain,
 }
 
@@ -202,42 +192,23 @@ impl Pipeline {
             input_gain: Gain::new(params.input_gain_db),
             high_pass: HighPass::new(params.cutoff),
             high_pass_mix: f32::from(params.high_pass),
-            dry_delay: Delay::new(DENOISER_DELAY_SAMPLES),
+            dry_delay: Delay::new(DELAY_SAMPLES),
             denoiser: Box::new(dpdfnet::Denoiser::new()?),
             denoiser_mix: 0.0,
             denoiser_warmup: dpdfnet::DELAY_HOPS,
-            vad_delay: params
-                .gate
-                .then(|| Delay::new(DELAY_SAMPLES - DENOISER_DELAY_SAMPLES)),
-            detector: Detector::new()?,
-            decimator: Decimator::default(),
-            vad_buffer: [0.0; CHUNK],
-            vad_fill: 0,
-            last_probability: None,
-            gate: Gate::default(),
-            gate_was_enabled: params.gate,
+            gate: SilenceGate::new(params.gate),
             output_gain: Gain::new(params.output_gain_db),
         })
     }
 
     pub(crate) fn for_capture(&self, gate_enabled: bool) -> Self {
         let mut pipeline = self.clone();
-        pipeline.vad_delay =
-            gate_enabled.then(|| Delay::new(DELAY_SAMPLES - DENOISER_DELAY_SAMPLES));
-        pipeline.gate_was_enabled = gate_enabled;
+        pipeline.gate = SilenceGate::new(gate_enabled);
         pipeline
     }
 
-    pub(crate) fn needs_gate_buffer(&self, gate_enabled: bool) -> bool {
-        gate_enabled && self.vad_delay.is_none()
-    }
-
     pub fn delay_samples(&self) -> usize {
-        if self.vad_delay.is_some() {
-            DELAY_SAMPLES
-        } else {
-            DENOISER_DELAY_SAMPLES
-        }
+        DELAY_SAMPLES
     }
 
     pub fn process(&mut self, raw: &Frame, params: Params) -> Result<(Frame, Levels)> {
@@ -284,64 +255,24 @@ impl Pipeline {
             self.denoiser_warmup = DENOISER_RESTART_HOPS;
         }
 
-        if params.gate != self.gate_was_enabled {
-            self.detector.reset()?;
-            self.decimator.reset();
-            self.vad_fill = 0;
-            self.last_probability = None;
-            self.gate.reset_decision();
-            self.gate_was_enabled = params.gate;
-        }
-
-        let gate_input = if let Some(delay) = &mut self.vad_delay {
-            delay.push(denoised)
-        } else {
-            denoised
-        };
-        let mut output = gate_input;
-        if self.vad_delay.is_some() && (params.gate || !self.gate.at_unity()) {
-            // Detect speech before denoising so the gate can open on the first syllable.
-            for (incoming, sample) in filtered.into_iter().zip(&mut output) {
-                *sample = (*sample * self.gate.next_gain(params.gate)).clamp(-1.0, 1.0);
-                // A frame decision can affect the output starting at the next sample.
-                if params.gate {
-                    self.push_vad(incoming, params.threshold, params.close_frames)?;
-                }
-            }
-        } else {
-            output = gate_input.map(|sample| sample.clamp(-1.0, 1.0));
-        }
+        let mut output = denoised;
+        self.gate
+            .apply(&mut output, params.gate, params.gate_threshold_dbfs);
+        output = output.map(|sample| sample.clamp(-1.0, 1.0));
 
         let levels = if measure {
             Levels {
                 stages: [
                     [rms(&input), rms(&filtered)],
                     [rms(&dry), rms(&denoised)],
-                    [rms(&gate_input), rms(&output)],
+                    [rms(&denoised), rms(&output)],
                 ],
-                probability: self.last_probability,
             }
         } else {
             Levels::default()
         };
         self.output_gain.apply(&mut output, params.output_gain_db);
         Ok((output, levels))
-    }
-
-    fn push_vad(&mut self, sample: f32, threshold: f32, close_frames: u32) -> Result<()> {
-        if let Some(decimated) = self.decimator.push(sample) {
-            self.vad_buffer[self.vad_fill] = decimated;
-            self.vad_fill += 1;
-            if self.vad_fill == CHUNK {
-                let probability = self.detector.probability(&self.vad_buffer)?;
-                let previous_probability = self.last_probability.unwrap_or_default();
-                self.gate
-                    .update(probability, previous_probability, threshold, close_frames);
-                self.last_probability = Some(probability);
-                self.vad_fill = 0;
-            }
-        }
-        Ok(())
     }
 }
 

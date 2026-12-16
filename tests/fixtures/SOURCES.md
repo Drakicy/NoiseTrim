@@ -23,6 +23,6 @@ The training recordings come from `clean_trainset_28spk_wav.zip` and `noisy_trai
 
 The low-cut test mixes a 30 Hz tone into clean speech and checks that the filter attenuates the tone more than the speech. The denoiser test checks for an improvement in SI-SDR on at least 5 of the 10 noisy recordings.
 
-The gate test replays quiet speech after a 2.5 s pause using the background estimated from the paired tracks. It uses the clean version as a reference to measure speech in the output. At least 5 of the 10 recordings must pass speech and attenuate the pause more than the speech. The tests report the measured levels for each recording.
+The Silence gate test plays each recording after a 2.5 s pause at both its original level and a quiet level of −60 dBFS RMS. The test compares renders with the gate on and off at the default −85 dBFS threshold. It checks that each speech start stays within 1 dB, that pauses become no louder, and that at least half the pauses at each level go completely silent.
 
 The README examples use the original noisy recordings `p232_005`, `p226_008`, and `p226_042`. NoiseTrim's default processing produces the matching `-after.wav` files. The exported clips have the same duration as the originals, with the processing delay trimmed for comparison.

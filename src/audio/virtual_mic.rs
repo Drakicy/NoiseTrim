@@ -728,20 +728,26 @@ mod tests {
                 && playback_count()? == 1
                 && session.output_db() > -48.0)
         })
-        .context("Start local playback without voice isolation")?;
+        .context("Start local playback with the Silence gate off")?;
         while let Ok(levels) = session.levels.pop() {
             ensure!(
-                levels.probability.is_none(),
-                "Ran voice isolation while disabled"
+                levels.stages[2][0] == levels.stages[2][1],
+                "The disabled Silence gate changed the signal"
             );
         }
+        let with_gate = Params {
+            gate: true,
+            ..params
+        };
         wait_for(|| {
-            session.update(params);
+            session.update(with_gate);
             ensure!(session.state != State::Failed, "{:?}", session.error);
-            Ok(std::iter::from_fn(|| session.levels.pop().ok())
-                .any(|levels| levels.probability.is_some()))
+            Ok(session.state == State::Running
+                && capture_count()? == 1
+                && playback_count()? == 1
+                && session.levels.pop().is_ok())
         })
-        .context("Enable voice isolation while local playback is running")?;
+        .context("Enable the Silence gate while local playback is running")?;
         let sources: Vec<SourceInfo> = server.list(Command::GetSourceInfoList)?;
         ensure!(
             sources
@@ -760,7 +766,7 @@ mod tests {
         ensure!(capture_count()? == 1 && playback_count()? == 1);
         session.stop();
         wait_for(|| {
-            session.update(params);
+            session.update(with_gate);
             Ok(session.is_finished() && capture_count()? == 0 && playback_count()? == 0)
         })?;
         Ok(())

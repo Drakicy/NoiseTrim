@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use noisetrim::{
     audio::{Devices, Dropouts, Endpoint, Route, Session, State},
     dsp::{
-        FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_GAIN_DB, MIN_GAIN_DB, Params,
-        silero::{FRAME_MS, MAX_CLOSE_FRAMES, MIN_CLOSE_FRAMES},
+        FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_GAIN_DB, MAX_GATE_THRESHOLD_DBFS, MIN_GAIN_DB,
+        MIN_GATE_THRESHOLD_DBFS, Params,
     },
 };
 
@@ -51,12 +51,12 @@ const MODE_SWITCH_WIDTH: f32 = 152.0;
 const CONTROL_HEADER_HEIGHT: f32 = 46.0;
 const STAGE_HEADER_HEIGHT: f32 = 28.0;
 const HISTORY: usize = 120;
-const DISPLAY_FLOOR_DBFS: f32 = -60.0;
-const DBFS_TICKS: [(f32, &str); 5] = [
-    (DISPLAY_FLOOR_DBFS, "−60"),
-    (-45.0, "−45"),
-    (-30.0, "−30"),
-    (-15.0, "−15"),
+const DBFS_TICKS: [(f32, &str); 6] = [
+    (FLOOR_DB, "−100"),
+    (-80.0, "−80"),
+    (-60.0, "−60"),
+    (-40.0, "−40"),
+    (-20.0, "−20"),
     (0.0, "0"),
 ];
 const SETTINGS_KEY: &str = "mic-cleaner-preferences";
@@ -738,16 +738,25 @@ impl NoiseTrim {
                 );
             },
         );
-        let probability = self.history.back().and_then(|levels| levels.probability);
         stage(
             ui,
             &self.history,
             2,
             true,
-            |ui| stage_header(ui, "Voice isolation", &mut params.gate),
+            |ui| stage_header(ui, "Silence gate", &mut params.gate),
             |ui| {
-                speech_confidence(ui, &mut params.threshold, probability);
-                speech_hold(ui, &mut params.close_frames);
+                slider(
+                    ui,
+                    "Threshold",
+                    egui::Slider::new(
+                        &mut params.gate_threshold_dbfs,
+                        MIN_GATE_THRESHOLD_DBFS..=MAX_GATE_THRESHOLD_DBFS,
+                    )
+                    .suffix(" dBFS"),
+                )
+                .on_hover_text(
+                    "Level that opens the gate. The gate closes 6 dB lower after a 200 ms hold.",
+                );
             },
         );
     }
@@ -1056,7 +1065,7 @@ fn gain_control(ui: &mut Ui, label: &str, gain: &mut i32) {
 }
 
 fn level_fraction(db: f32) -> f32 {
-    ((db - DISPLAY_FLOOR_DBFS) / -DISPLAY_FLOOR_DBFS).clamp(0.0, 1.0)
+    ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0)
 }
 
 fn level_meter(ui: &mut Ui, db: f32, running: bool, dropouts: Option<Dropouts>) {
@@ -1066,8 +1075,8 @@ fn level_meter(ui: &mut Ui, db: f32, running: bool, dropouts: Option<Dropouts>) 
             ui.label(
                 RichText::new(if !running {
                     "— dBFS".into()
-                } else if db <= DISPLAY_FLOOR_DBFS {
-                    "≤ −60 dBFS".into()
+                } else if db <= FLOOR_DB {
+                    "≤ −100 dBFS".into()
                 } else {
                     format!("{:.0} dBFS", db.min(0.0))
                 })
@@ -1095,7 +1104,9 @@ fn level_meter(ui: &mut Ui, db: f32, running: bool, dropouts: Option<Dropouts>) 
         ui.painter().rect_filled(segment, 2, color);
     }
     response.on_hover_ui(|ui| {
-        ui.label("Output level after gain. The display bottoms out at −60 dBFS.");
+        ui.label(format!(
+            "Output level after gain. The display bottoms out at {FLOOR_DB:.0} dBFS."
+        ));
         if let Some(stats) = dropouts
             && (stats.underruns > 0 || stats.input_samples > 0 || stats.output_samples > 0)
         {
@@ -1199,112 +1210,6 @@ fn slider(ui: &mut Ui, label: &str, control: egui::Slider<'_>) -> Response {
     })
 }
 
-fn speech_hold(ui: &mut Ui, frames: &mut u32) {
-    control_row(ui, |ui| {
-        let label = parameter_label(ui, "Speech hold")
-            .on_hover_text("How long the microphone stays open during a pause in speech.");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let size = vec2(30.0, ui.spacing().interact_size.y);
-            if ui
-                .add_enabled(*frames < MAX_CLOSE_FRAMES, Button::new("+").min_size(size))
-                .on_hover_text(format!("Increase speech hold by {FRAME_MS} ms"))
-                .clicked()
-            {
-                *frames += 1;
-            }
-            let mut hold_ms = *frames * FRAME_MS;
-            let changed = editable(ui, |ui| {
-                ui.add_sized(
-                    vec2(PARAMETER_VALUE_WIDTH, size.y),
-                    egui::DragValue::new(&mut hold_ms)
-                        .range(MIN_CLOSE_FRAMES * FRAME_MS..=MAX_CLOSE_FRAMES * FRAME_MS)
-                        .speed(f64::from(FRAME_MS))
-                        .suffix(" ms")
-                        .update_while_editing(false),
-                )
-                .labelled_by(label.id)
-            })
-            .changed();
-            if changed {
-                *frames = (hold_ms + FRAME_MS / 2) / FRAME_MS;
-            }
-            if ui
-                .add_enabled(*frames > MIN_CLOSE_FRAMES, Button::new("−").min_size(size))
-                .on_hover_text(format!("Decrease speech hold by {FRAME_MS} ms"))
-                .clicked()
-            {
-                *frames -= 1;
-            }
-        });
-    });
-}
-
-fn speech_confidence(ui: &mut Ui, threshold: &mut f32, probability: Option<f32>) {
-    control_row(ui, |ui| {
-        let label = parameter_label(ui, "Speech threshold");
-        let mut percent = (*threshold * 100.0).round() as u32;
-        let threshold_range = 20..=85;
-        let field_size = vec2(PARAMETER_VALUE_WIDTH, ui.spacing().interact_size.y);
-        let width = parameter_track_width(ui);
-        let response = ui
-            .scope(|ui| {
-                ui.spacing_mut().slider_width = width;
-                // Use the slider's input and accessibility handling with a custom track.
-                ui.set_opacity(0.0);
-                ui.add(
-                    egui::Slider::from_get_set(0.0..=100.0, |value| {
-                        if let Some(value) = value {
-                            percent = (value as u32)
-                                .clamp(*threshold_range.start(), *threshold_range.end());
-                        }
-                        f64::from(percent)
-                    })
-                    .step_by(1.0)
-                    .smart_aim(false)
-                    .show_value(false)
-                    .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.0 }),
-                )
-            })
-            .inner
-            .labelled_by(label.id)
-            .on_hover_text("The gate opens after one speech frame. The closing threshold is 15 percentage points lower.");
-        let field = editable(ui, |ui| {
-            ui.add_sized(
-                field_size,
-                egui::DragValue::new(&mut percent)
-                    .range(threshold_range)
-                    .suffix("%"),
-            )
-            .labelled_by(label.id)
-        });
-        if response.changed() || field.changed() {
-            *threshold = percent as f32 / 100.0;
-        }
-        let bar = Rect::from_center_size(response.rect.center(), vec2(response.rect.width(), 9.0));
-        let confidence = probability.unwrap_or_default().clamp(0.0, 1.0);
-        let color = if confidence >= *threshold { OUT } else { IN };
-        ui.painter().rect_filled(bar, 3, GRID);
-        if confidence > 0.0 {
-            let fill = Rect::from_min_size(bar.min, vec2(bar.width() * confidence, bar.height()));
-            ui.painter().rect_filled(fill, 3, color);
-        }
-        let marker = bar.left() + bar.width() * *threshold;
-        let marker_color = if response.hovered() || response.has_focus() || field.has_focus() {
-            OUT
-        } else {
-            TEXT
-        };
-        ui.painter().line_segment(
-            [
-                pos2(marker, bar.top() - 3.0),
-                pos2(marker, bar.bottom() + 3.0),
-            ],
-            Stroke::new(2.0, marker_color),
-        );
-    });
-}
-
 fn on_off(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     let (text, color) = if enabled { ("On", OUT) } else { ("Off", MUTED) };
     let response = ui.add(
@@ -1349,13 +1254,19 @@ fn stage(
             ui.set_min_height(ui.available_height());
         }
         header(ui);
-        graph(ui, history, index);
+        let height = if fill_column {
+            (ui.available_height() - CONTROL_ROW_HEIGHT - ui.spacing().item_spacing.y).max(80.0)
+        } else {
+            80.0
+        };
+        graph(ui, history, index, height);
         controls(ui);
     });
 }
 
-fn graph(ui: &mut Ui, history: &VecDeque<Levels>, stage: usize) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 80.0), Sense::hover());
+fn graph(ui: &mut Ui, history: &VecDeque<Levels>, stage: usize, height: f32) {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let plot = Rect::from_min_max(
         pos2(rect.left() + 31.0, rect.top() + 5.0),
         pos2(rect.right() - 4.0, rect.bottom() - 5.0),
@@ -1414,7 +1325,7 @@ fn graph(ui: &mut Ui, history: &VecDeque<Levels>, stage: usize) {
         ));
     }
     response.on_hover_text(
-        "Stage input and output levels over the last six seconds, from −60 to 0 dBFS",
+        "Stage input and output levels over the last six seconds, from −100 to 0 dBFS",
     );
 }
 
@@ -1440,13 +1351,14 @@ mod tests {
             fn flush(&mut self) {}
         }
 
-        let legacy = r#"(params:(output_gain_db:-4.6, attenuation:18.6, gate:false, denoise:false, NOISE_MODE), automatic_update_checks:false, listeners:{"playback":"recorder"})"#;
+        let legacy = r#"(params:(output_gain_db:-4.6, attenuation:18.6, gate:false, threshold:0.6, close_frames:6, denoise:false, NOISE_MODE), automatic_update_checks:false, listeners:{"playback":"recorder"})"#;
         for field in ["", "noise_mode:Performance", "noise_mode:Quality"] {
             let mut storage = TestStorage(Some(legacy.replace("NOISE_MODE", field)));
             let mut old: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
             assert_eq!(old.params.input_gain_db, 0);
             assert_eq!(old.params.output_gain_db, -5);
             assert_eq!(old.params.attenuation, 19);
+            assert_eq!(old.params.gate_threshold_dbfs, -85);
             assert!(!old.params.denoise && !old.params.gate && !old.automatic_update_checks);
             assert!(!old.virtual_mic_listener);
             assert_eq!(
@@ -1456,12 +1368,14 @@ mod tests {
 
             old.params.input_gain_db = -3;
             old.params.output_gain_db = 150;
+            old.params.gate_threshold_dbfs = -90;
             old.virtual_mic_listener = true;
             eframe::set_value(&mut storage, SETTINGS_KEY, &old);
             assert!(!storage.0.as_ref().unwrap().contains("noise_mode"));
             let current: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
             assert_eq!(current.params.input_gain_db, -3);
             assert_eq!(current.params.attenuation, 19);
+            assert_eq!(current.params.gate_threshold_dbfs, -90);
             assert!(current.virtual_mic_listener);
             let capped = Params {
                 input_gain_db: -150,
@@ -1476,8 +1390,9 @@ mod tests {
     #[test]
     fn levels_flatline_at_the_display_floor() {
         assert_eq!(level_fraction(FLOOR_DB), 0.0);
-        assert_eq!(level_fraction(-60.0), 0.0);
-        assert_eq!(level_fraction(-30.0), 0.5);
+        assert_eq!(level_fraction(-110.0), 0.0);
+        assert_eq!(level_fraction(-50.0), 0.5);
+        assert_eq!(level_fraction(-85.0), 0.15);
         assert_eq!(level_fraction(0.0), 1.0);
         assert_eq!(level_fraction(6.0), 1.0);
     }
