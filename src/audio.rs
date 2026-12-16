@@ -189,6 +189,11 @@ impl Devices {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn detect_listener(output: &str, input: Option<&str>) -> Option<String> {
+    wasapi::detect_listener(output, input).ok().flatten()
+}
+
 fn selectable_listener(id: &DeviceId) -> bool {
     let _ = id;
     #[cfg(target_os = "linux")]

@@ -13,7 +13,7 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 
 use noisetrim::{
-    audio::{Devices, Dropouts, Endpoint, Listener, Route, Session, State},
+    audio::{Devices, Dropouts, Listener, Route, Session, State},
     dsp::{
         FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_GAIN_DB, MAX_GATE_THRESHOLD_DBFS, MIN_GAIN_DB,
         MIN_GATE_THRESHOLD_DBFS, Params,
@@ -132,6 +132,8 @@ pub struct NoiseTrim {
     fit_initial_window: bool,
     preferences: Preferences,
     devices: Devices,
+    #[cfg(target_os = "windows")]
+    automatic_listener: Option<String>,
     session: Option<Session>,
     mode: Mode,
     pending_start: bool,
@@ -216,6 +218,8 @@ impl NoiseTrim {
             pending_start: preferences.power_on,
             preferences,
             devices: Devices::default(),
+            #[cfg(target_os = "windows")]
+            automatic_listener: None,
             session: None,
             history: VecDeque::with_capacity(HISTORY),
             meter: FLOOR_DB,
@@ -237,6 +241,19 @@ impl NoiseTrim {
         #[cfg(not(target_os = "windows"))]
         if self.preferences.input.is_none() {
             self.preferences.input = self.devices.default_input.clone();
+        }
+        self.refresh_automatic_listener();
+    }
+
+    fn refresh_automatic_listener(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.automatic_listener = match &self.preferences.route {
+                Some(Route::Hardware(output)) => {
+                    noisetrim::audio::detect_listener(output, self.preferences.input.as_deref())
+                }
+                _ => None,
+            };
         }
     }
 
@@ -529,22 +546,6 @@ impl NoiseTrim {
     }
 
     fn routing(&mut self, ui: &mut Ui) {
-        let input_label = self
-            .preferences
-            .input
-            .as_ref()
-            .and_then(|id| {
-                self.devices
-                    .inputs
-                    .iter()
-                    .find(|endpoint| endpoint.id == *id)
-            })
-            .map(|endpoint| endpoint.name.as_str())
-            .unwrap_or(if self.preferences.input.is_some() {
-                "Unavailable microphone"
-            } else {
-                "Choose microphone"
-            });
         let output_label = self
             .preferences
             .route
@@ -565,12 +566,29 @@ impl NoiseTrim {
                     .num_columns(2)
                     .spacing(vec2(gap, 7.0))
                     .show(ui, |ui| {
+                        let mut route_changed = false;
                         column_label(
                             ui,
                             RichText::new("Input device").color(MUTED),
                             DEVICE_LABEL_WIDTH,
                         )
                         .on_hover_text("Microphone to capture");
+                        let input_label = self
+                            .preferences
+                            .input
+                            .as_ref()
+                            .and_then(|id| {
+                                self.devices
+                                    .inputs
+                                    .iter()
+                                    .find(|endpoint| endpoint.id == *id)
+                            })
+                            .map(|endpoint| endpoint.name.as_str())
+                            .unwrap_or(if self.preferences.input.is_some() {
+                                "Unavailable microphone"
+                            } else {
+                                "Choose microphone"
+                            });
                         let input = editable(ui, |ui| {
                             egui::ComboBox::from_id_salt("input-device")
                                 .selected_text(input_label)
@@ -581,11 +599,13 @@ impl NoiseTrim {
                                         ui.label("No microphones found");
                                     }
                                     for endpoint in &self.devices.inputs {
-                                        ui.selectable_value(
-                                            &mut self.preferences.input,
-                                            Some(endpoint.id.clone()),
-                                            &endpoint.name,
-                                        );
+                                        route_changed |= ui
+                                            .selectable_value(
+                                                &mut self.preferences.input,
+                                                Some(endpoint.id.clone()),
+                                                &endpoint.name,
+                                            )
+                                            .changed();
                                     }
                                 })
                         });
@@ -618,11 +638,13 @@ impl NoiseTrim {
                                         );
                                     }
                                     for endpoint in &self.devices.outputs {
-                                        ui.selectable_value(
-                                            &mut self.preferences.route,
-                                            Some(Route::Hardware(endpoint.id.clone())),
-                                            &endpoint.name,
-                                        );
+                                        route_changed |= ui
+                                            .selectable_value(
+                                                &mut self.preferences.route,
+                                                Some(Route::Hardware(endpoint.id.clone())),
+                                                &endpoint.name,
+                                            )
+                                            .changed();
                                     }
                                 })
                         });
@@ -634,22 +656,17 @@ impl NoiseTrim {
                             )
                         });
                         ui.end_row();
-                        Self::listener_picker(
-                            ui,
-                            width,
-                            &mut self.preferences,
-                            &self.devices.listeners,
-                        );
+                        if route_changed {
+                            self.refresh_automatic_listener();
+                        }
+                        self.listener_picker(ui, width);
                     });
             });
     }
 
-    fn listener_picker(
-        ui: &mut Ui,
-        width: f32,
-        preferences: &mut Preferences,
-        devices: &[Endpoint],
-    ) {
+    fn listener_picker(&mut self, ui: &mut Ui, width: f32) {
+        let preferences = &mut self.preferences;
+        let devices = &self.devices.listeners;
         let automatic = preferences.route == Some(Route::VirtualMic);
         let help = if automatic {
             "NoiseTrim opens the microphone when another app records from it."
@@ -686,6 +703,13 @@ impl NoiseTrim {
         } else {
             "None"
         };
+        #[cfg(target_os = "windows")]
+        let detected_name = self.automatic_listener.as_ref().and_then(|id| {
+            devices
+                .iter()
+                .find(|endpoint| endpoint.id.eq_ignore_ascii_case(id))
+                .map(|endpoint| endpoint.name.as_str())
+        });
         let text = match &current {
             Listener::Device(id) if Some(id) == preferences.input.as_ref() => {
                 "Choose another listener"
@@ -695,7 +719,7 @@ impl NoiseTrim {
                 .find(|endpoint| endpoint.id == *id)
                 .map_or("Unavailable listener", |endpoint| endpoint.name.as_str()),
             #[cfg(target_os = "windows")]
-            Listener::Automatic => "Automatic",
+            Listener::Automatic => detected_name.unwrap_or("Automatic"),
             Listener::Continuous => continuous,
         };
         let mut selected = current.clone();
@@ -707,7 +731,13 @@ impl NoiseTrim {
                     .width(width)
                     .show_ui(ui, |ui| {
                         #[cfg(target_os = "windows")]
-                        ui.selectable_value(&mut selected, Listener::Automatic, "Automatic");
+                        {
+                            let label = detected_name.map_or_else(
+                                || "Automatic".to_owned(),
+                                |name| format!("Automatic · {name}"),
+                            );
+                            ui.selectable_value(&mut selected, Listener::Automatic, label);
+                        }
                         ui.selectable_value(&mut selected, Listener::Continuous, continuous);
                         for endpoint in devices {
                             if preferences.input.as_ref() != Some(&endpoint.id) {

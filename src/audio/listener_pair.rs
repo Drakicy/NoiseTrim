@@ -47,6 +47,10 @@ mod tests {
             find(&devices, "Playback-Route", "physical-mic"),
             Some("record-route")
         );
+        assert_eq!(
+            find(&devices, "playback-other", "physical-mic"),
+            Some("record-other")
+        );
         assert_eq!(find(&devices, "playback-route", "Record-Route"), None);
         assert_eq!(find(&devices, "speakers", "physical-mic"), None);
     }

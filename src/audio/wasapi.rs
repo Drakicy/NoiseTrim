@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Result, ensure};
 use cpal::{DeviceId, HostId};
 use windows::Win32::{
-    Foundation::{ERROR_NOT_FOUND, RPC_E_DISCONNECTED},
+    Foundation::{ERROR_NOT_FOUND, RPC_E_CHANGED_MODE, RPC_E_DISCONNECTED},
     Media::Audio::{
         AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED,
         AUDCLNT_E_SERVICE_NOT_RUNNING, AudioSessionDisconnectReason, AudioSessionState,
@@ -21,8 +21,8 @@ use windows::Win32::{
         IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, eCapture,
     },
     System::Com::{
-        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-        CoUninitialize,
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
+        CoInitializeEx, CoTaskMemFree, CoUninitialize,
     },
 };
 use windows_core::{
@@ -52,6 +52,34 @@ impl Drop for ComApartment {
 }
 
 type SessionReference = AgileReference<IAudioSessionControl>;
+
+pub(super) fn detect_listener(output: &str, input: Option<&str>) -> Result<Option<String>> {
+    // The device picker may already have initialized COM. Read-only endpoint queries
+    // can use the current apartment, and must balance only successful initializations.
+    let status = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _apartment = if status == RPC_E_CHANGED_MODE {
+        None
+    } else {
+        status.ok()?;
+        Some(ComApartment)
+    };
+    Ok(recording_device_for_output(output, input)?.map(|device| device.to_string()))
+}
+
+fn recording_device_for_output(output: &str, input: Option<&str>) -> Result<Option<DeviceId>> {
+    let output: DeviceId = output.parse()?;
+    let input = input.map(str::parse::<DeviceId>).transpose()?;
+    if output.host() != HostId::Wasapi {
+        return Ok(None);
+    }
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+    let input = input.as_ref().map_or("", DeviceId::id);
+    Ok(
+        pairing::find_recording_endpoint(&enumerator, output.id(), input)?
+            .map(|id| DeviceId::new(HostId::Wasapi, id)),
+    )
+}
 
 #[implement(IAudioSessionNotification)]
 struct NewSession {
@@ -152,19 +180,10 @@ impl CaptureWatch {
         input: &str,
         signal: &Arc<ListenerSignal>,
     ) -> Result<Option<Self>> {
-        let output: DeviceId = output.parse()?;
-        let input: DeviceId = input.parse()?;
-        if output.host() != HostId::Wasapi {
-            return Ok(None);
-        }
         let apartment = ComApartment::new()?;
-        let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-        let Some(id) = pairing::find_recording_endpoint(&enumerator, output.id(), input.id())?
-        else {
+        let Some(id) = recording_device_for_output(output, Some(input))? else {
             return Ok(None);
         };
-        let id = DeviceId::new(HostId::Wasapi, id);
         Self::new(&id, apartment, signal).map(Some)
     }
 
