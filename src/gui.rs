@@ -799,7 +799,8 @@ impl NoiseTrim {
         });
         let params = &mut self.preferences.params;
         card().show(ui, |ui| {
-            stage_header(ui, "Low-cut filter", &mut params.high_pass);
+            stage_header(ui, "Rumble filter", &mut params.high_pass)
+                .on_hover_text("Reduces low-frequency rumble picked up by the microphone.");
             slider(
                 ui,
                 "Cutoff",
@@ -819,7 +820,8 @@ impl NoiseTrim {
             .on_hover_text("0 dB bypasses noise reduction. 100 dB applies full noise reduction.");
         });
         card().show(ui, |ui| {
-            stage_header(ui, "Auto gain", &mut params.auto_gain);
+            stage_header(ui, "Auto level", &mut params.auto_gain)
+                .on_hover_text("Keeps your microphone volume more consistent.");
             slider(
                 ui,
                 "Target level",
@@ -1254,12 +1256,12 @@ fn on_off(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     response
 }
 
-fn stage_header(ui: &mut Ui, title: &str, enabled: &mut bool) {
+fn stage_header(ui: &mut Ui, title: &str, enabled: &mut bool) -> Response {
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), STAGE_HEADER_HEIGHT),
         Layout::left_to_right(Align::Center),
         |ui| {
-            ui.label(RichText::new(title).size(15.0).strong());
+            let label = ui.label(RichText::new(title).size(15.0).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().interact_size.y = STAGE_HEADER_HEIGHT;
                 ui.spacing_mut().button_padding.y = 4.0;
@@ -1267,8 +1269,10 @@ fn stage_header(ui: &mut Ui, title: &str, enabled: &mut bool) {
                     *enabled = !*enabled;
                 }
             });
+            label
         },
-    );
+    )
+    .inner
 }
 
 fn graph(ui: &mut Ui, history: &VecDeque<Levels>, stage: usize) {

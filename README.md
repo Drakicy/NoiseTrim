@@ -60,11 +60,11 @@ If a selected audio device disconnects, NoiseTrim retries the same device in the
 | Control | What it does |
 | --- | --- |
 | **Echo cancellation** | Reduces speaker audio that leaks into your mic. **Speaker device** defaults to the system playback device. |
-| **Low-cut filter** | Reduces low-frequency rumble with an adjustable cutoff. |
+| **Rumble filter** | Reduces low-frequency rumble with an adjustable cutoff. |
 | **Noise reduction** | Reduces background noise at the selected strength. |
-| **Auto gain** | Adjusts the cleaned mic toward the selected average level. |
+| **Auto level** | Adjusts the cleaned mic toward the selected average level. |
 
-Switch each stage on or off independently. Echo cancellation and Auto gain start off by default. The Echo cancellation and Noise reduction graphs and the output meter use a −100 to 0 dBFS scale.
+Switch each stage on or off independently. Echo cancellation and Auto level start off by default. The Echo cancellation and Noise reduction graphs and the output meter use a −100 to 0 dBFS scale.
 
 ## Signal processing
 
@@ -78,18 +78,18 @@ config:
 flowchart TD
     Mic(["Microphone input<br/>48 kHz mono · 10 ms blocks"]) --> AEC["Echo cancellation<br/>Sonora AEC3"]
     Speakers(["Selected speaker playback"]) -. reference .-> AEC
-    AEC --> Low["Low-cut filter<br/>Butterworth"]
+    AEC --> Low["Rumble filter<br/>Butterworth"]
     Low --> Denoise["Noise reduction<br/>DPDFNet-2 · 50 ms path"]
-    Denoise --> AGC["Auto gain<br/>Target level and peak protection"]
+    Denoise --> AGC["Auto level<br/>Target level and peak protection"]
     AGC --> Device(["Selected output device"])
 ```
 
 1. **Echo cancellation** uses Sonora's Rust port of WebRTC AEC3. It estimates speaker leakage from the playback reference and suppresses the echo left after adaptive subtraction. NoiseTrim reads the selected speaker mix through WASAPI loopback on Windows and a PulseAudio-compatible sink monitor on Linux. It bypasses this stage in **Test** mode or when the reference is unavailable or points to NoiseTrim's own output. The reference stream follows capture and closes when the last listener stops. [Sonora](https://github.com/dignifiedquire/sonora)
-2. **Low-cut filter** applies a second-order Butterworth high-pass filter with a 12 dB/octave roll-off. The default cutoff is 80 Hz and can be set from 40 to 200 Hz.
+2. **Rumble filter** applies a second-order Butterworth high-pass filter with a 12 dB/octave roll-off. The default cutoff is 80 Hz and can be set from 40 to 200 Hz.
 3. **Noise reduction** uses DPDFNet-2 at 48 kHz. A peak-limited boost brings quiet input toward −30 dBFS RMS, and NoiseTrim reverses that boost after the denoiser's delay. **Strength** sets the attenuation limit. At 0 dB, the signal bypasses enhancement. At the 100 dB default, the model runs at full strength. Intermediate values mix in a delay-aligned copy of the input. [DPDFNet on GitHub](https://github.com/ceva-ip/DPDFNet)
-4. **Auto gain** tracks the RMS of the cleaned signal and adjusts it toward **−20 dBFS** by default. Its target ranges from −30 to −14 dBFS. Gain rises gradually, comes down faster, and stops adapting to signals below −65 dBFS. After a quiet pause it returns toward unity. Peak protection caps the stage's output at −1 dBFS.
+4. **Auto level** tracks the RMS of the cleaned signal and adjusts it toward **−20 dBFS** by default. Its target ranges from −30 to −14 dBFS. Gain rises gradually, comes down faster, and stops adapting to signals below −65 dBFS. After a quiet pause it returns toward unity. Peak protection caps the stage's output at −1 dBFS.
 
-The DPDFNet-2 path has 50 ms of processing delay. Active echo cancellation adds about 9 ms of algorithmic delay. Auto gain runs on the existing block and adds no lookahead. Audio devices and playback buffering can add latency.
+The DPDFNet-2 path has 50 ms of processing delay. Active echo cancellation adds about 9 ms of algorithmic delay. Auto level runs on the existing block and adds no lookahead. Audio devices and playback buffering can add latency.
 
 On Linux and Windows x64, DPDFNet-2 uses Ceva's bundled W7A8 kernels on CPUs with AVX2 and FMA. CPUs without those instructions use the built-in Tract implementation.
 
