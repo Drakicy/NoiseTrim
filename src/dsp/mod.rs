@@ -202,10 +202,10 @@ impl Pipeline {
             self.denoiser_warmup = DENOISER_RESTART_HOPS;
         }
 
-        let mut output = denoised;
-        self.auto_gain
-            .apply(&mut output, params.auto_gain, params.gain_target_dbfs);
-        output = output.map(|sample| sample.clamp(-1.0, 1.0));
+        let output = self
+            .auto_gain
+            .apply(&denoised, params.auto_gain, params.gain_target_dbfs)?
+            .map(|sample| sample.clamp(-1.0, 1.0));
 
         let levels = if measure {
             Levels {

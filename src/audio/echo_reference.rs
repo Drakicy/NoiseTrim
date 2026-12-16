@@ -81,10 +81,7 @@ struct ReferenceStream {
     speaker: DeviceId,
     input: Consumer<[f32; 2]>,
     errors: Receiver<()>,
-    input_block: Vec<[f32; 2]>,
-    converters: Option<[Converter; 2]>,
-    planar: [Vec<f32>; 2],
-    decoded: VecDeque<[f32; 2]>,
+    resampler: Option<ReferenceResampler>,
     echo: EchoCancellation,
 }
 
@@ -96,8 +93,10 @@ impl ReferenceStream {
             rate >= 8_000 && supported.channels() > 0,
             "Unsupported speaker reference format"
         );
-        let chunk = rate / 100;
         let channels = if supported.channels() == 2 { 2 } else { 1 };
+        let resampler = (rate != RATE)
+            .then(|| ReferenceResampler::new(rate, channels))
+            .transpose()?;
         let (producer, input) = RingBuffer::new(rate / 4);
         let (send_error, errors) = mpsc::sync_channel(1);
         let config = stream_config(&monitor, &supported);
@@ -114,47 +113,90 @@ impl ReferenceStream {
             speaker: id,
             input,
             errors,
-            input_block: vec![[0.0; 2]; chunk],
-            converters: if rate != RATE {
-                Some([
-                    Converter::new(rate, RATE, chunk)?,
-                    Converter::new(rate, RATE, chunk)?,
-                ])
-            } else {
-                None
-            },
-            planar: [vec![0.0; chunk], vec![0.0; chunk]],
-            decoded: VecDeque::with_capacity(HOP * 3),
+            resampler,
             echo: EchoCancellation::new(channels),
         })
     }
 
     fn process(&mut self, mic: &Frame) -> Result<Frame> {
-        let chunk = self.input_block.len();
+        let chunk = self
+            .resampler
+            .as_ref()
+            .map_or(HOP, |resampler| resampler.interleaved.len());
         let available = self.input.slots();
         if available > 6 * chunk {
             self.input.read_chunk(available - 2 * chunk)?.commit_all();
-            self.decoded.clear();
-        }
-        while self.decoded.len() < HOP && self.input.slots() >= chunk {
-            self.input.pop_entire_slice(&mut self.input_block)?;
-            if let Some([left, right]) = &mut self.converters {
-                let [a, b] = &mut self.planar;
-                for ((a, b), &[left, right]) in a.iter_mut().zip(b).zip(&self.input_block) {
-                    *a = left;
-                    *b = right;
-                }
-                let a = left.run(&self.planar[0])?;
-                let b = right.run(&self.planar[1])?;
-                self.decoded
-                    .extend(a.iter().zip(b).map(|(&left, &right)| [left, right]));
-            } else {
-                self.decoded.extend(self.input_block.iter().copied());
+            if let Some(resampler) = &mut self.resampler {
+                resampler.decoded.clear();
             }
         }
         // Some loopback drivers stop supplying frames during digital silence.
         let mut render = [[0.0; HOP]; 2];
-        let [left, right] = &mut render;
+        if let Some(resampler) = &mut self.resampler {
+            resampler.read(&mut self.input, &mut render)?;
+        } else if self.input.slots() >= HOP {
+            // At 48 kHz, read directly into AEC3's planar frame without a staging queue.
+            let frames = self.input.read_chunk(HOP)?;
+            let (head, tail) = frames.as_slices();
+            let [left, right] = &mut render;
+            for ((left, right), &[a, b]) in left.iter_mut().zip(right).zip(head.iter().chain(tail))
+            {
+                *left = a;
+                *right = b;
+            }
+            frames.commit_all();
+        }
+        self.echo.process(&render, mic)
+    }
+}
+
+struct ReferenceResampler {
+    interleaved: Vec<[f32; 2]>,
+    planar: [Vec<f32>; 2],
+    left: Converter,
+    right: Option<Converter>,
+    decoded: VecDeque<[f32; 2]>,
+}
+
+impl ReferenceResampler {
+    fn new(rate: usize, channels: u16) -> Result<Self> {
+        let chunk = rate / 100;
+        let right = (channels == 2)
+            .then(|| Converter::new(rate, RATE, chunk))
+            .transpose()?;
+        Ok(Self {
+            interleaved: vec![[0.0; 2]; chunk],
+            planar: [
+                vec![0.0; chunk],
+                vec![0.0; if right.is_some() { chunk } else { 0 }],
+            ],
+            left: Converter::new(rate, RATE, chunk)?,
+            right,
+            decoded: VecDeque::with_capacity(HOP * 3),
+        })
+    }
+
+    fn read(&mut self, input: &mut Consumer<[f32; 2]>, render: &mut [Frame; 2]) -> Result<()> {
+        let chunk = self.interleaved.len();
+        while self.decoded.len() < HOP && input.slots() >= chunk {
+            input.pop_entire_slice(&mut self.interleaved)?;
+            let [left, right] = &mut self.planar;
+            for (dest, &[sample, _]) in left.iter_mut().zip(&self.interleaved) {
+                *dest = sample;
+            }
+            let left = self.left.run(left)?;
+            if let Some(converter) = &mut self.right {
+                for (dest, &[_, sample]) in right.iter_mut().zip(&self.interleaved) {
+                    *dest = sample;
+                }
+                let right = converter.run(right)?;
+                self.decoded
+                    .extend(left.iter().zip(right).map(|(&a, &b)| [a, b]));
+            } else {
+                self.decoded.extend(left.iter().map(|&a| [a, 0.0]));
+            }
+        }
+        let [left, right] = render;
         for ((left, right), [a, b]) in left
             .iter_mut()
             .zip(right)
@@ -163,7 +205,7 @@ impl ReferenceStream {
             *left = a;
             *right = b;
         }
-        self.echo.process(&render, mic)
+        Ok(())
     }
 }
 

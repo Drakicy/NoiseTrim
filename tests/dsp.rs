@@ -237,7 +237,7 @@ fn full_chain_retains_speech_and_removes_noise_during_pauses() {
 }
 
 #[test]
-fn auto_gain_reaches_its_target_and_protects_peaks_without_muting_quiet_audio() {
+fn agc2_boosts_quiet_speech_limits_peaks_and_leaves_steady_noise_quiet() {
     let bypass = Params {
         high_pass: false,
         denoise: false,
@@ -248,28 +248,56 @@ fn auto_gain_reaches_its_target_and_protects_peaks_without_muting_quiet_audio() 
         ..bypass
     };
     let mut chain = Pipeline::new(enabled).unwrap();
-    let quiet = [0.02; HOP];
-    let mut steady = None;
-    for _ in 0..350 {
-        steady = Some(chain.process(&quiet, enabled).unwrap());
+    let clip = speech();
+    let gain = 10.0_f32.powf((-34.0 - rms(&clip)) / 20.0);
+    let samples: Vec<_> = clip
+        .iter()
+        .cycle()
+        .take(RATE * 10)
+        .map(|s| s * gain)
+        .collect();
+    let mut output = Vec::new();
+    for input in samples.as_chunks::<HOP>().0 {
+        output.extend(chain.process(input, enabled).unwrap().0);
     }
-    let (leveled, _) = steady.unwrap();
-    assert!((rms(&leveled) + 20.0).abs() < 0.05);
+    let start = RATE * 6;
+    let end = output.len();
+    let boost =
+        rms(&output[start..end]) - rms(&samples[start - DELAY_SAMPLES..end - DELAY_SAMPLES]);
+    assert!(
+        (3.0..=18.0).contains(&boost),
+        "AGC2 speech boost: {boost:.1} dB"
+    );
 
-    let mut transient = quiet;
-    transient[HOP / 2] = 0.95;
+    let mut transient = [0.0; HOP];
+    transient[HOP / 2] = 0.99;
     chain.process(&transient, enabled).unwrap();
+    let silence = [0.0; HOP];
     for _ in 1..DELAY_SAMPLES / HOP {
-        chain.process(&quiet, enabled).unwrap();
+        chain.process(&silence, enabled).unwrap();
     }
-    let (limited, _) = chain.process(&quiet, enabled).unwrap();
-    assert!(rms(&limited).is_finite());
-    assert!((limited[HOP / 2] - 0.891_250_9).abs() < 0.001);
+    let (limited, _) = chain.process(&silence, enabled).unwrap();
+    assert!((0.55..=0.892).contains(&limited[HOP / 2].abs()));
 
-    let very_quiet = [0.0001; HOP];
-    for _ in 0..200 {
-        chain.process(&very_quiet, enabled).unwrap();
+    let mut seed = 49;
+    let noise_amplitude = 10.0_f32.powf(-55.0 / 20.0) * 3.0_f32.sqrt();
+    let mut fresh = Pipeline::new(enabled).unwrap();
+    let mut noise_after_speech = Vec::new();
+    let mut noise_only = Vec::new();
+    for hop in 0..800 {
+        let raw = std::array::from_fn(|_| noise(&mut seed) * noise_amplitude);
+        let (after_speech, _) = chain.process(&raw, enabled).unwrap();
+        let (quiet, _) = fresh.process(&raw, enabled).unwrap();
+        if hop >= 600 {
+            noise_after_speech.extend(after_speech);
+            noise_only.extend(quiet);
+        }
     }
-    assert_eq!(chain.process(&very_quiet, enabled).unwrap().0, very_quiet);
-    assert_eq!(chain.process(&very_quiet, bypass).unwrap().0, very_quiet);
+    let steady_noise_dbfs = rms(&noise_only);
+    let after_speech_dbfs = rms(&noise_after_speech);
+    eprintln!(
+        "AGC2 noise-only {steady_noise_dbfs:.1} dBFS, after speech {after_speech_dbfs:.1} dBFS"
+    );
+    assert!((-60.0..=-53.0).contains(&steady_noise_dbfs));
+    assert!((-60.0..=-45.0).contains(&after_speech_dbfs));
 }

@@ -25,7 +25,7 @@ bash scripts/export-audio-videos.sh
 
 ## Linux benchmark
 
-NoiseTrim 1.2.0 ran in the tray on an AMD EPYC 9V74 VM with Debian 13 and PipeWire 1.4.2. The benchmark replayed excerpts from the 10 noisy speech fixtures twice per configuration through a 48 kHz mono capture path with a 10 ms PipeWire quantum. A delayed copy of simulated speaker playback was mixed into the input in both configurations.
+The released NoiseTrim 1.2.0 build ran in the tray on an AMD EPYC 9V74 VM with Debian 13 and PipeWire 1.4.2. The benchmark replayed excerpts from the 10 noisy speech fixtures twice per configuration through a 48 kHz mono capture path with a 10 ms PipeWire quantum. A delayed copy of simulated speaker playback was mixed into the input in both configurations.
 
 | Processing | Median latency | Observed latency range | Average CPU usage |
 | --- | ---: | ---: | ---: |
@@ -44,7 +44,7 @@ Get the Windows executable or Linux archive from [NoiseTrim Releases](https://gi
 ## Set up your microphone
 
 1. With NoiseTrim **Off**, choose your physical microphone under **Input device**.
-2. Switch to **Test** to hear the cleaned signal through your default speakers or headphones, then switch back to **Off** to change routing.
+2. Switch to **Test** to hear the cleaned signal through your default speakers or headphones, then switch back to **Off** to change routing. Echo cancellation is inactive during Test. To test it, use **On** and record from the NoiseTrim output in another app.
 3. Choose an **Output device** and switch to **On**. Select the corresponding recording device in the app you want to use.
 
 On Linux, choose **NoiseTrim Microphone** as the output in NoiseTrim and as the input in the app you want to use. On Windows, choose a virtual audio cable's playback device as the output in NoiseTrim and select its paired recording device as the input in the other app.
@@ -87,7 +87,7 @@ flowchart TD
 1. **Echo cancellation** uses Sonora's Rust port of WebRTC AEC3. It estimates speaker leakage from the playback reference and suppresses the echo left after adaptive subtraction. NoiseTrim reads the selected speaker mix through WASAPI loopback on Windows and a PulseAudio-compatible sink monitor on Linux. It bypasses this stage in **Test** mode or when the reference is unavailable or points to NoiseTrim's own output. The reference stream follows capture and closes when the last listener stops. [Sonora](https://github.com/dignifiedquire/sonora)
 2. **Rumble filter** applies a second-order Butterworth high-pass filter with a 12 dB/octave roll-off. The default cutoff is 80 Hz and can be set from 40 to 200 Hz.
 3. **Noise reduction** uses DPDFNet-2 at 48 kHz. A peak-limited boost brings quiet input toward −30 dBFS RMS, and NoiseTrim reverses that boost after the denoiser's delay. **Strength** sets the attenuation limit. At 0 dB, the signal bypasses enhancement. At the 100 dB default, the model runs at full strength. Intermediate values mix in a delay-aligned copy of the input. [DPDFNet on GitHub](https://github.com/ceva-ip/DPDFNet)
-4. **Auto level** tracks the RMS of the cleaned signal and adjusts it toward **−20 dBFS** by default. Its target ranges from −30 to −14 dBFS. Gain rises gradually and comes down faster. The level estimate pauses below −65 dBFS, and gain returns toward unity after 400 ms of quiet. Peak protection caps the stage's output at −1 dBFS.
+4. **Auto level** uses Sonora's WebRTC AGC2 adaptive digital controller after noise reduction. The target marker sets speech headroom, with a default of **−20 dBFS** and a range from −30 to −14 dBFS. AGC2 estimates speech and background noise, caps boost at 18 dB, and limits boost to keep the estimated noise floor below −50 dBFS where possible. Peak protection caps the stage's output at −1 dBFS. [Sonora](https://github.com/dignifiedquire/sonora)
 
 The DPDFNet-2 path has 50 ms of processing delay. Active echo cancellation adds about 9 ms of algorithmic delay. Auto level runs on the existing block and adds no lookahead. Audio devices and playback buffering can add latency.
 

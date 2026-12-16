@@ -1,69 +1,109 @@
-use super::{Frame, HOP, db_from_power, mean_power};
+use anyhow::{Context, Result};
+use sonora::{
+    AudioProcessing, Config, StreamConfig,
+    config::{AdaptiveDigital, GainController2},
+};
 
-const MIN_ACTIVE_DBFS: f32 = -65.0;
-const MAX_ADJUSTMENT_DB: f32 = 18.0;
-const BOOST_PER_HOP_DB: f32 = 0.06;
-const CUT_PER_HOP_DB: f32 = 0.6;
-const PAUSE_HOPS: u16 = 40;
-const PEAK_CEILING: f32 = 0.891_250_9; // −1 dBFS
+use super::{Frame, HOP, RATE, blend, rms};
 
-#[derive(Clone, Default)]
+const MAX_BOOST_DB: f32 = 18.0;
+const SPEECH_CREST_DB: f32 = 14.0;
+const PEAK_CEILING_DBFS: f32 = -1.0;
+const PEAK_CEILING: f32 = 0.891_250_9;
+
+#[derive(Default)]
 pub(super) struct AutoGain {
-    speech_power: f32,
-    gain_db: f32,
-    quiet_hops: u16,
+    active: Option<Agc2>,
+}
+
+impl Clone for AutoGain {
+    fn clone(&self) -> Self {
+        // Each stream cloned from the pipeline template starts with fresh AGC2 state.
+        Self::default()
+    }
 }
 
 impl AutoGain {
-    pub(super) fn apply(&mut self, frame: &mut Frame, enabled: bool, target_dbfs: i32) {
-        let previous = self.gain_db;
-        if enabled {
-            let power = mean_power(frame);
-            let active = db_from_power(power) >= MIN_ACTIVE_DBFS;
-            if active {
-                self.quiet_hops = 0;
-                if self.speech_power == 0.0 {
-                    self.speech_power = power;
-                } else {
-                    // Follow louder speech quickly. Let syllable gaps decay more slowly.
-                    let weight = if power > self.speech_power {
-                        0.25
-                    } else {
-                        0.035
-                    };
-                    self.speech_power += weight * (power - self.speech_power);
-                }
-                let requested = (target_dbfs as f32 - db_from_power(self.speech_power))
-                    .clamp(-MAX_ADJUSTMENT_DB, MAX_ADJUSTMENT_DB);
-                self.gain_db += (requested - self.gain_db).clamp(-CUT_PER_HOP_DB, BOOST_PER_HOP_DB);
-            } else {
-                self.quiet_hops = self.quiet_hops.saturating_add(1);
-                if self.quiet_hops >= PAUSE_HOPS {
-                    self.speech_power = 0.0;
-                    self.gain_db += (-self.gain_db).clamp(-0.2, 0.2);
-                }
-            }
-        } else {
-            *self = Self::default();
-            if previous == 0.0 {
-                return;
-            }
+    pub(super) fn apply(
+        &mut self,
+        input: &Frame,
+        enabled: bool,
+        target_dbfs: i32,
+    ) -> Result<Frame> {
+        if !enabled {
+            let Some(mut active) = self.active.take() else {
+                return Ok(*input);
+            };
+            let mut wet = active.process(input)?;
+            blend(input, &mut wet, &mut 1.0, 0.0);
+            return Ok(wet);
         }
 
-        let mut start = 10.0_f32.powf(previous / 20.0);
-        let mut end = 10.0_f32.powf(self.gain_db / 20.0);
-        if enabled {
-            let peak = frame
-                .iter()
-                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-            let safe = PEAK_CEILING / peak.max(f32::MIN_POSITIVE);
-            start = start.min(safe);
-            end = end.min(safe);
-            self.gain_db = 20.0 * end.log10();
+        let Some(active) = &mut self.active else {
+            let mut active = Agc2::new(target_dbfs);
+            let mut wet = active.process(input)?;
+            blend(input, &mut wet, &mut 0.0, 1.0);
+            self.active = Some(active);
+            return Ok(wet);
+        };
+
+        if active.target_dbfs == target_dbfs {
+            return active.process(input);
         }
-        let step = (end - start) / HOP as f32;
-        for (index, sample) in frame.iter_mut().enumerate() {
-            *sample *= start + (index + 1) as f32 * step;
+
+        // Sonora resets AGC2 on a configuration change. Start near the previous gain
+        // and crossfade this block so changing the target does not cause a step.
+        let previous = active.process(input)?;
+        let initial_gain_db =
+            (rms(&previous) - rms(input) - PEAK_CEILING_DBFS).clamp(0.0, MAX_BOOST_DB);
+        active
+            .engine
+            .apply_config(agc2_config(target_dbfs, initial_gain_db));
+        active.target_dbfs = target_dbfs;
+        let mut wet = active.process(input)?;
+        blend(&previous, &mut wet, &mut 0.0, 1.0);
+        Ok(wet)
+    }
+}
+
+struct Agc2 {
+    engine: Box<AudioProcessing>,
+    target_dbfs: i32,
+}
+
+impl Agc2 {
+    fn new(target_dbfs: i32) -> Self {
+        let engine = AudioProcessing::builder()
+            .capture_config(StreamConfig::new(RATE as u32, 1))
+            .config(agc2_config(target_dbfs, 0.0))
+            .build();
+        Self {
+            engine: Box::new(engine),
+            target_dbfs,
         }
+    }
+
+    fn process(&mut self, input: &Frame) -> Result<Frame> {
+        let mut output = [0.0; HOP];
+        self.engine
+            .process_capture_f32(&[input], &mut [&mut output])
+            .context("Process Auto level with AGC2")?;
+        Ok(output.map(|sample| sample * PEAK_CEILING))
+    }
+}
+
+fn agc2_config(target_dbfs: i32, initial_gain_db: f32) -> Config {
+    Config {
+        gain_controller2: Some(GainController2 {
+            adaptive_digital: Some(AdaptiveDigital {
+                // AGC2's saturation protector estimates crest factor separately.
+                headroom_db: (-target_dbfs as f32 - SPEECH_CREST_DB).max(0.0),
+                max_gain_db: MAX_BOOST_DB,
+                initial_gain_db,
+                ..AdaptiveDigital::default()
+            }),
+            ..GainController2::default()
+        }),
+        ..Config::default()
     }
 }

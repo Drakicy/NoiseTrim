@@ -63,6 +63,7 @@ const CONTROL_HEADER_HEIGHT: f32 = 39.0;
 const STAGE_HEADER_HEIGHT: f32 = 28.0;
 const STAGE_TITLE_SIZE: f32 = 15.0;
 const STAGE_GRAPH_HEIGHT: f32 = 90.5;
+const TEST_ECHO_HELP: &str = "Echo cancellation is inactive in Test because Test plays your microphone through the default output. Use On to apply echo cancellation.";
 const HISTORY: usize = 120;
 const DBFS_TICKS: [(f32, &str); 6] = [
     (FLOOR_DB, "−100"),
@@ -748,12 +749,15 @@ impl NoiseTrim {
                 .map_or("Speaker unavailable", |endpoint| endpoint.name.as_str()),
             None => "System default",
         };
+        let testing = self.mode == Mode::Test;
         let unavailable = self.mode == Mode::On
             && self.preferences.params.echo_cancel
             && self.session.as_ref().is_some_and(|session| {
                 session.state == State::Running && !session.echo_reference_ready()
             });
-        let help = if unavailable {
+        let help = if testing {
+            TEST_ECHO_HELP
+        } else if unavailable {
             "The playback reference is unavailable. Switch the microphone off to change the speaker device."
         } else if self.session.is_some() {
             "Switch the microphone off to change the speaker device."
@@ -763,10 +767,12 @@ impl NoiseTrim {
         control_row(ui, |ui| {
             let name = parameter_label(ui, "Speaker device").on_hover_text(help);
             let width = ui.available_width();
-            ui.add_enabled_ui(self.session.is_none(), |ui| {
+            ui.add_enabled_ui(self.session.is_none() && !testing, |ui| {
                 editable(ui, |ui| {
                     egui::ComboBox::from_id_salt("echo-speaker")
-                        .selected_text(if unavailable {
+                        .selected_text(if testing {
+                            "Inactive in Test"
+                        } else if unavailable {
                             "Speaker unavailable"
                         } else {
                             label
@@ -796,12 +802,21 @@ impl NoiseTrim {
         // Share the height of the two card gaps between the graphs.
         let graph_height = STAGE_GRAPH_HEIGHT - section_gap;
         card().show(ui, |ui| {
-            stage_header(
-                ui,
-                "Echo cancellation",
-                &mut self.preferences.params.echo_cancel,
-            );
-            graph(ui, &self.history, 0, graph_height);
+            if self.mode == Mode::Test {
+                let mut echo_active = false;
+                ui.add_enabled_ui(false, |ui| {
+                    stage_header(ui, "Echo cancellation", &mut echo_active)
+                        .on_disabled_hover_text(TEST_ECHO_HELP);
+                });
+                graph(ui, &VecDeque::new(), 0, graph_height);
+            } else {
+                stage_header(
+                    ui,
+                    "Echo cancellation",
+                    &mut self.preferences.params.echo_cancel,
+                );
+                graph(ui, &self.history, 0, graph_height);
+            }
             self.speaker_picker(ui);
         });
         ui.add_space(section_gap);
