@@ -63,10 +63,6 @@ pub(super) fn detect_listener(output: &str, input: Option<&str>) -> Result<Optio
         status.ok()?;
         Some(ComApartment)
     };
-    Ok(recording_device_for_output(output, input)?.map(|device| device.to_string()))
-}
-
-fn recording_device_for_output(output: &str, input: Option<&str>) -> Result<Option<DeviceId>> {
     let output: DeviceId = output.parse()?;
     let input = input.map(str::parse::<DeviceId>).transpose()?;
     if output.host() != HostId::Wasapi {
@@ -77,7 +73,7 @@ fn recording_device_for_output(output: &str, input: Option<&str>) -> Result<Opti
     let input = input.as_ref().map_or("", DeviceId::id);
     Ok(
         pairing::find_recording_endpoint(&enumerator, output.id(), input)?
-            .map(|id| DeviceId::new(HostId::Wasapi, id)),
+            .map(|id| DeviceId::new(HostId::Wasapi, id).to_string()),
     )
 }
 
@@ -173,18 +169,6 @@ impl CaptureWatch {
             "Choose a Windows recording endpoint"
         );
         Self::new(&id, ComApartment::new()?, signal)
-    }
-
-    pub(super) fn for_output(
-        output: &str,
-        input: &str,
-        signal: &Arc<ListenerSignal>,
-    ) -> Result<Option<Self>> {
-        let apartment = ComApartment::new()?;
-        let Some(id) = recording_device_for_output(output, Some(input))? else {
-            return Ok(None);
-        };
-        Self::new(&id, apartment, signal).map(Some)
     }
 
     fn new(

@@ -351,10 +351,7 @@ pub struct Session {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum Listener {
-    #[cfg(target_os = "windows")]
     #[default]
-    Automatic,
-    #[cfg_attr(not(target_os = "windows"), default)]
     Continuous,
     Device(String),
 }
@@ -851,16 +848,6 @@ impl Routing {
                     let watch = CaptureWatch::for_input(listener, signal)
                         .context("Open listener device")?;
                     return Ok(Self::WatchedOutput(id.clone(), watch));
-                }
-                #[cfg(target_os = "windows")]
-                if *listener == Listener::Automatic {
-                    match CaptureWatch::for_output(id, input, signal) {
-                        Ok(Some(watch)) => return Ok(Self::WatchedOutput(id.clone(), watch)),
-                        Ok(None) => {}
-                        Err(error) => {
-                            eprintln!("Detect the recording endpoint for this output: {error:#}")
-                        }
-                    }
                 }
                 Ok(Self::Hardware(id.clone()))
             }
