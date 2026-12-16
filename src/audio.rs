@@ -342,11 +342,6 @@ pub struct Session {
     pub error: Option<String>,
 }
 
-enum Listener {
-    Device(String),
-    VirtualMic,
-}
-
 impl Session {
     pub fn start(
         input: String,
@@ -374,27 +369,7 @@ impl Session {
                 "Choose a playback device for this listener"
             );
         }
-        Self::launch(
-            input,
-            Some(route),
-            listener.map(Listener::Device),
-            params,
-            wake_ui,
-        )
-    }
-
-    pub fn start_virtual_mic_with_listener(
-        input: String,
-        params: Params,
-        wake_ui: impl Fn() + Send + 'static,
-    ) -> Result<Self> {
-        Self::launch(
-            input,
-            Some(Route::VirtualMic),
-            Some(Listener::VirtualMic),
-            params,
-            wake_ui,
-        )
+        Self::launch(input, Some(route), listener, params, wake_ui)
     }
 
     pub fn start_listening(
@@ -408,7 +383,7 @@ impl Session {
     fn launch(
         input: String,
         route: Option<Route>,
-        listener: Option<Listener>,
+        listener: Option<String>,
         params: Params,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
@@ -430,7 +405,7 @@ impl Session {
             .name("noisetrim-audio".into())
             .spawn(move || {
                 let mut worker = worker;
-                if let Err(error) = worker.run(&input, route, listener.as_ref()) {
+                if let Err(error) = worker.run(&input, route, listener.as_deref()) {
                     worker.report(Message::Failure(format!("{error:#}")));
                 } else {
                     (worker.wake_ui)();
@@ -588,12 +563,7 @@ impl Worker {
         Ok(())
     }
 
-    fn run(
-        &mut self,
-        input: &str,
-        route: Option<Route>,
-        listener: Option<&Listener>,
-    ) -> Result<()> {
+    fn run(&mut self, input: &str, route: Option<Route>, listener: Option<&str>) -> Result<()> {
         // Keep a clean initial state for each period of capture.
         let template = Pipeline::new(self.controls.load())?;
         let listener_signal = ListenerSignal::new();
@@ -709,7 +679,7 @@ impl Worker {
     ) -> Result<Streams> {
         let input = device(input, true).context("Find the selected microphone")?;
         #[cfg(native_pipewire)]
-        if let Routing::Native(source, _) = routing {
+        if let Routing::Native(source) = routing {
             let pipeline = template.for_capture(gate_enabled);
             let output = Output::open_native(source, self.meters.clone());
             let capture = Active::new_native(source, &input.id()?, pipeline, self.meters.clone())?;
@@ -840,12 +810,12 @@ fn loss_of_callbacks_requires_reconnecting() -> Result<()> {
 
 enum Routing {
     #[cfg(native_pipewire)]
-    Native(std::rc::Rc<pipewire::Source>, bool),
+    Native(std::rc::Rc<pipewire::Source>),
     Hardware(String),
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     WatchedOutput(String, CaptureWatch),
     #[cfg(target_os = "linux")]
-    Virtual(virtual_mic::VirtualMic, bool),
+    Virtual(virtual_mic::VirtualMic),
     DefaultOutput,
 }
 
@@ -853,14 +823,14 @@ impl Routing {
     fn open(
         input: &str,
         route: Option<&Route>,
-        listener: Option<&Listener>,
+        listener: Option<&str>,
         signal: &Arc<ListenerSignal>,
     ) -> Result<Self> {
         let _ = (input, listener, signal);
         match route {
             Some(Route::Hardware(id)) => {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
-                if let Some(Listener::Device(listener)) = listener {
+                if let Some(listener) = listener {
                     let watch = CaptureWatch::for_input(listener, signal)
                         .context("Open listener device")?;
                     return Ok(Self::WatchedOutput(id.clone(), watch));
@@ -869,18 +839,15 @@ impl Routing {
             }
             #[cfg(target_os = "linux")]
             Some(Route::VirtualMic) => {
-                let watched = matches!(listener, Some(Listener::VirtualMic));
                 #[cfg(native_pipewire)]
                 match pipewire::Source::try_open(input, Arc::clone(signal)) {
-                    Ok(Some(source)) => return Ok(Self::Native(source, watched)),
+                    Ok(Some(source)) => return Ok(Self::Native(source)),
                     Ok(None) => {}
                     Err(error) => eprintln!("Use PulseAudio for the virtual microphone: {error:#}"),
                 }
                 let mut endpoint = virtual_mic::VirtualMic::new()?;
-                if watched {
-                    endpoint.watch_listener(signal);
-                }
-                Ok(Self::Virtual(endpoint, watched))
+                endpoint.watch_listener(signal);
+                Ok(Self::Virtual(endpoint))
             }
             #[cfg(not(target_os = "linux"))]
             Some(Route::VirtualMic) => anyhow::bail!("Choose a playback device for your output"),
@@ -891,20 +858,18 @@ impl Routing {
     fn demand(&mut self) -> Result<(bool, Duration)> {
         Ok(match self {
             #[cfg(native_pipewire)]
-            Self::Native(source, watched) => {
+            Self::Native(source) => {
                 source.check()?;
-                (!*watched || source.is_streaming(), Duration::from_secs(1))
+                (source.is_streaming(), Duration::from_secs(1))
             }
             Self::Hardware(_) | Self::DefaultOutput => (true, Duration::from_secs(60)),
-            #[cfg(target_os = "linux")]
-            Self::Virtual(_, false) => (true, Duration::from_secs(60)),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::WatchedOutput(_, watch) => (
                 watch.is_listened_to().context("Check listener device")?,
                 watch.poll_interval(),
             ),
             #[cfg(target_os = "linux")]
-            Self::Virtual(endpoint, true) => (
+            Self::Virtual(endpoint) => (
                 endpoint
                     .is_listened_to()
                     .context("Check who is recording the virtual mic")?,
@@ -916,12 +881,12 @@ impl Routing {
     fn destination(&self) -> Result<Device> {
         match self {
             #[cfg(native_pipewire)]
-            Self::Native(_, _) => unreachable!("PipeWire routes open their own streams"),
+            Self::Native(_) => unreachable!("PipeWire routes open their own streams"),
             Self::Hardware(id) => device(id, false),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::WatchedOutput(id, _) => device(id, false),
             #[cfg(target_os = "linux")]
-            Self::Virtual(endpoint, _) => find_device(&endpoint.sink_id()),
+            Self::Virtual(endpoint) => find_device(&endpoint.sink_id()),
             Self::DefaultOutput => {
                 let output = cpal::default_host()
                     .default_output_device()
@@ -936,7 +901,7 @@ impl Routing {
 
     fn check_endpoint(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if let Self::Virtual(endpoint, _) = self {
+        if let Self::Virtual(endpoint) = self {
             endpoint.check()?;
         }
         Ok(())

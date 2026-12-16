@@ -67,7 +67,6 @@ struct Preferences {
     input: Option<String>,
     route: Option<Route>,
     listeners: BTreeMap<String, String>,
-    virtual_mic_listener: bool,
     params: Params,
     power_on: bool,
     automatic_update_checks: bool,
@@ -79,7 +78,6 @@ impl Default for Preferences {
             input: None,
             route: Route::default_route(),
             listeners: BTreeMap::new(),
-            virtual_mic_listener: false,
             params: Params::default(),
             power_on: false,
             automatic_update_checks: true,
@@ -269,9 +267,6 @@ impl NoiseTrim {
         let wake = move || ctx.request_repaint();
         let params = self.preferences.params;
         let result = match (self.mode, &self.preferences.route) {
-            (Mode::On, Some(Route::VirtualMic)) if self.preferences.virtual_mic_listener => {
-                Session::start_virtual_mic_with_listener(input.clone(), params, wake)
-            }
             (Mode::On, Some(route)) => Session::start_with_listener(
                 input.clone(),
                 route.clone(),
@@ -402,7 +397,7 @@ impl NoiseTrim {
             ),
             Some(State::WaitingForListener) => (
                 "Waiting for listener",
-                "Record from the listener device in your other app.",
+                "Select the cleaned microphone in your other app.",
                 IN,
             ),
             Some(State::Running) if self.mode == Mode::Test => (
@@ -621,19 +616,32 @@ impl NoiseTrim {
         preferences: &mut Preferences,
         devices: &[Endpoint],
     ) {
-        let help = "Choose the recording device your other app uses, or None to process continuously while On.";
+        let automatic = preferences.route == Some(Route::VirtualMic);
+        let help = if automatic {
+            "NoiseTrim opens the microphone when another app records from it."
+        } else {
+            "Choose the recording device your other app uses, or None to process continuously while On."
+        };
         let label = column_label(
             ui,
             RichText::new("Listener device").color(MUTED),
             DEVICE_LABEL_WIDTH,
         )
         .on_hover_text(help);
+        if automatic {
+            ui.add_sized(
+                vec2(width, ui.spacing().interact_size.y),
+                egui::Label::new(Route::VirtualMic.label(&[])).truncate(),
+            )
+            .labelled_by(label.id)
+            .on_hover_text(help);
+            ui.end_row();
+            return;
+        }
         let output = match &preferences.route {
             Some(Route::Hardware(id)) => Some(id),
             _ => None,
         };
-        let virtual_mic =
-            (preferences.route == Some(Route::VirtualMic)).then(|| Route::VirtualMic.label(&[]));
         let current = output.and_then(|id| preferences.listeners.get(id));
         let mut selected = current.cloned();
         let text = match current {
@@ -642,7 +650,6 @@ impl NoiseTrim {
                 .iter()
                 .find(|endpoint| endpoint.id == *id)
                 .map_or("Unavailable listener", |endpoint| endpoint.name.as_str()),
-            None if preferences.virtual_mic_listener => virtual_mic.as_deref().unwrap_or("None"),
             None => "None",
         };
         ui.add_enabled_ui(preferences.route.is_some(), |ui| {
@@ -652,15 +659,6 @@ impl NoiseTrim {
                     .truncate()
                     .width(width)
                     .show_ui(ui, |ui| {
-                        if let Some(name) = &virtual_mic {
-                            ui.selectable_value(
-                                &mut preferences.virtual_mic_listener,
-                                false,
-                                "None",
-                            );
-                            ui.selectable_value(&mut preferences.virtual_mic_listener, true, name);
-                            return;
-                        }
                         ui.selectable_value(&mut selected, None, "None");
                         for endpoint in devices {
                             if preferences.input.as_ref() != Some(&endpoint.id) {
@@ -1351,7 +1349,7 @@ mod tests {
             fn flush(&mut self) {}
         }
 
-        let legacy = r#"(params:(output_gain_db:-4.6, attenuation:18.6, gate:false, threshold:0.6, close_frames:6, denoise:false, NOISE_MODE), automatic_update_checks:false, listeners:{"playback":"recorder"})"#;
+        let legacy = r#"(params:(output_gain_db:-4.6, attenuation:18.6, gate:false, threshold:0.6, close_frames:6, denoise:false, NOISE_MODE), automatic_update_checks:false, virtual_mic_listener:false, listeners:{"playback":"recorder"})"#;
         for field in ["", "noise_mode:Performance", "noise_mode:Quality"] {
             let mut storage = TestStorage(Some(legacy.replace("NOISE_MODE", field)));
             let mut old: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
@@ -1360,7 +1358,6 @@ mod tests {
             assert_eq!(old.params.attenuation, 19);
             assert_eq!(old.params.gate_threshold_dbfs, -85);
             assert!(!old.params.denoise && !old.params.gate && !old.automatic_update_checks);
-            assert!(!old.virtual_mic_listener);
             assert_eq!(
                 old.listeners.get("playback").map(String::as_str),
                 Some("recorder")
@@ -1369,14 +1366,16 @@ mod tests {
             old.params.input_gain_db = -3;
             old.params.output_gain_db = 150;
             old.params.gate_threshold_dbfs = -90;
-            old.virtual_mic_listener = true;
             eframe::set_value(&mut storage, SETTINGS_KEY, &old);
             assert!(!storage.0.as_ref().unwrap().contains("noise_mode"));
             let current: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
             assert_eq!(current.params.input_gain_db, -3);
             assert_eq!(current.params.attenuation, 19);
             assert_eq!(current.params.gate_threshold_dbfs, -90);
-            assert!(current.virtual_mic_listener);
+            assert_eq!(
+                current.listeners.get("playback").map(String::as_str),
+                Some("recorder")
+            );
             let capped = Params {
                 input_gain_db: -150,
                 ..current.params

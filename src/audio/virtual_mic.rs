@@ -603,23 +603,13 @@ mod tests {
             })
         };
         let mut session = Session::start(input.clone(), Route::VirtualMic, params, || {})?;
-        wait_state(&mut session, State::Running).context("Start without a listener")?;
-        wait_for(|| Ok(capture_count()? == 1 && playback_count()? == 1))
-            .context("Keep capture and playback open with no recording clients")?;
-        session.stop();
-        wait_for(|| {
-            session.update(params);
-            Ok(session.is_finished() && capture_count()? == 0 && playback_count()? == 0)
-        })?;
-
-        let mut session = Session::start_virtual_mic_with_listener(input.clone(), params, || {})?;
         wait_state(&mut session, State::WaitingForListener)
             .context("Wait for the virtual source to register")?;
         let notifications = ListenerSignal::new();
         let _events = ListenerEvents::subscribe(&notifications)?;
         ensure!(
             capture_count()? == 0 && playback_count()? == 0,
-            "Audio streams opened before the selected listener started recording"
+            "Audio streams opened before an app started recording"
         );
 
         let endpoint = find_device(&DeviceId::new(HostId::PulseAudio, SOURCE))?;

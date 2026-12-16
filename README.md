@@ -49,7 +49,7 @@ Get the Windows executable or Linux archive from [NoiseTrim Releases](https://gi
 
 On Linux, choose **NoiseTrim Microphone** as the output in NoiseTrim and as the input in the app you want to use. On Windows, choose a virtual audio cable's playback device as the output in NoiseTrim and select its paired recording device as the input in the other app.
 
-Choose **None** under **Listener device** to process continuously while **On**. Select the recording device as the listener to process on demand. NoiseTrim uses system audio notifications to open capture and playback when an app starts recording from that device and releases both when the last recorder stops.
+NoiseTrim automatically watches **NoiseTrim Microphone** on Linux. For an external output, choose its paired recording device as the **Listener device**, or choose **None** to process continuously while **On**. With a listener, NoiseTrim opens capture and playback when an app starts recording and releases both when the last recorder stops.
 
 If a selected audio device disconnects, NoiseTrim retries the same device in the background and resumes when the route is available.
 
