@@ -853,19 +853,22 @@ impl NoiseTrim {
 
     fn app_settings(&mut self, ui: &mut Ui) {
         card().show(ui, |ui| {
-            ui.set_min_height(ui.available_height());
-            let button_height = (ui.text_style_height(&egui::TextStyle::Button)
-                + 2.0 * ui.spacing().button_padding.y)
-                .max(ui.spacing().interact_size.y);
-            let warning_height = if self.startup_error.is_some() { 18.0 } else { 0.0 };
-            let footer_gap = 22.0;
-            let content_height = 2.0 * CONTROL_ROW_HEIGHT + 2.0 * button_height
-                + 4.0 * ui.spacing().item_spacing.y + warning_height + footer_gap;
-            let group_gap = (ui.available_height() - content_height).max(0.0);
-            ui.add_space(group_gap * 0.25);
+            let height = ui.available_height();
+            ui.set_min_height(height);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let row_gap = (height / 4.0 - CONTROL_ROW_HEIGHT).max(0.0);
+            let action_size = vec2(
+                (ui.available_width() - ui.spacing().item_spacing.x) * 0.5,
+                CONTROL_ROW_HEIGHT,
+            );
+            ui.add_space(row_gap * 0.5);
             control_row(ui, |ui| {
                 let label = "Start with the system";
                 ui.label(label);
+                if let Some(error) = &self.startup_error {
+                    ui.label(RichText::new("Unavailable").color(WARNING).size(12.0))
+                        .on_hover_text(error);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let enabled = self.startup_enabled.unwrap_or(false);
                     if ui.add_enabled_ui(startup::SUPPORTED && self.startup_enabled.is_some(), |ui| {
@@ -878,13 +881,9 @@ impl NoiseTrim {
                     }
                 });
             });
-            if let Some(error) = &self.startup_error {
-                ui.label(RichText::new("Couldn't access the startup setting.").color(WARNING).size(12.0))
-                    .on_hover_text(error);
-            }
 
             let updates_supported = self.updates.status != Status::Unsupported;
-            ui.add_space(group_gap * 0.75);
+            ui.add_space(row_gap);
             control_row(ui, |ui| {
                 ui.label("Check for updates automatically");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -899,9 +898,10 @@ impl NoiseTrim {
                     }
                 });
             });
-            let check_row = ui.horizontal(|ui| {
+            ui.add_space(row_gap);
+            control_row(ui, |ui| {
                 if matches!(self.updates.status, Status::Available(_)) {
-                    if ui.add(Button::new(RichText::new("Update now").color(BG).strong()).fill(OUT))
+                    if ui.add(Button::new(RichText::new("Update now").color(BG).strong()).fill(OUT).min_size(action_size))
                         .on_hover_text("Download, install, and restart NoiseTrim.")
                         .clicked()
                     {
@@ -915,7 +915,7 @@ impl NoiseTrim {
                         Status::Checking | Status::Unsupported => ("Check now", false),
                         _ => ("Check now", true),
                     };
-                    if ui.add_enabled(enabled, Button::new(label)).clicked() {
+                    if ui.add_enabled(enabled, Button::new(label).min_size(action_size)).clicked() {
                         self.check_updates(ui.ctx());
                     }
                 }
@@ -938,26 +938,21 @@ impl NoiseTrim {
                     ui.hyperlink_to(RichText::new(status).size(12.0), releases_url())
                         .on_hover_text("View releases with your GitHub account. Automatic checks of a private repository use NOISETRIM_GITHUB_TOKEN.");
                 } else {
-                    ui.add(egui::Label::new(RichText::new(status).color(MUTED).size(12.0)).truncate());
+                    ui.add(egui::Label::new(RichText::new(status).color(MUTED).size(12.0)).truncate().show_tooltip_when_elided(true));
                 }
-            }).response.rect;
+            });
 
-            let footer_row = ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), button_height),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        if ui.add_enabled(self.session.is_none(), Button::new("Refresh devices")).clicked() {
-                            self.refresh_devices();
-                        }
-                        if ui.button("Reset processing").clicked() {
-                            self.preferences.params = Params::default();
-                        }
-                    },
-                ).response.rect
-            }).inner;
-            let divider_y = (check_row.bottom() + footer_row.top()) * 0.5;
+            let divider_y = ui.cursor().top() + row_gap * 0.5;
             ui.painter().hline(ui.max_rect().x_range(), divider_y, Stroke::new(1.0, BORDER));
+            ui.add_space(row_gap);
+            control_row(ui, |ui| {
+                if ui.add_enabled(self.session.is_none(), Button::new("Refresh devices").min_size(action_size)).clicked() {
+                    self.refresh_devices();
+                }
+                if ui.add(Button::new("Reset processing").min_size(action_size)).clicked() {
+                    self.preferences.params = Params::default();
+                }
+            });
         });
     }
 }
