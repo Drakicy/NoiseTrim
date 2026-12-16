@@ -65,12 +65,14 @@ const STAGE_TITLE_SIZE: f32 = 15.0;
 const STAGE_GRAPH_HEIGHT: f32 = 90.5;
 const TEST_ECHO_HELP: &str = "Echo cancellation is inactive in Test because Test plays your microphone through the default output. Use On to apply echo cancellation.";
 const HISTORY: usize = 120;
-const DBFS_TICKS: [(f32, &str); 6] = [
-    (FLOOR_DB, "−100"),
-    (-80.0, "−80"),
-    (-60.0, "−60"),
+const DISPLAY_FLOOR_DB: f32 = -60.0;
+const DBFS_TICKS: [(f32, &str); 7] = [
+    (DISPLAY_FLOOR_DB, "−60"),
+    (-50.0, "−50"),
     (-40.0, "−40"),
+    (-30.0, "−30"),
     (-20.0, "−20"),
+    (-10.0, "−10"),
     (0.0, "0"),
 ];
 const SETTINGS_KEY: &str = "mic-cleaner-preferences";
@@ -1151,7 +1153,7 @@ fn mode_switch(ui: &mut Ui, current: Mode, can_route: bool, can_listen: bool) ->
 }
 
 fn level_fraction(db: f32) -> f32 {
-    ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0)
+    ((db - DISPLAY_FLOOR_DB) / -DISPLAY_FLOOR_DB).clamp(0.0, 1.0)
 }
 
 fn level_meter(
@@ -1181,7 +1183,7 @@ fn level_meter(
                 ui.spacing_mut().slider_width = width;
                 ui.set_opacity(0.0);
                 ui.add(
-                    egui::Slider::from_get_set(f64::from(FLOOR_DB)..=0.0, |value| {
+                    egui::Slider::from_get_set(f64::from(DISPLAY_FLOOR_DB)..=0.0, |value| {
                         if let Some(value) = value {
                             *target = (value.round() as i32)
                                 .clamp(MIN_GAIN_TARGET_DBFS, MAX_GAIN_TARGET_DBFS);
@@ -1250,9 +1252,12 @@ fn paint_level_meter(ui: &Ui, bar: Rect, level: f32, target: i32, marker_color: 
             pos2(bar.left() + level * bar.width(), bar.bottom()),
         );
         painter.with_clip_rect(fill).rect_filled(bar, 3, OUT);
-        if level > 0.9 {
-            let warning =
-                Rect::from_min_max(pos2(bar.left() + 0.9 * bar.width(), bar.top()), fill.max);
+        let warning_start = level_fraction(-10.0);
+        if level > warning_start {
+            let warning = Rect::from_min_max(
+                pos2(bar.left() + warning_start * bar.width(), bar.top()),
+                fill.max,
+            );
             painter.with_clip_rect(warning).rect_filled(bar, 3, WARNING);
         }
     }
@@ -1465,7 +1470,7 @@ fn graph(ui: &mut Ui, history: &VecDeque<Levels>, stage: usize, height: f32) {
         ));
     }
     response.on_hover_text(
-        "Stage input and output levels over the last six seconds, from −100 to 0 dBFS",
+        "Stage input and output levels over the last six seconds, from −60 to 0 dBFS",
     );
 }
 
@@ -1542,10 +1547,11 @@ mod tests {
 
     #[test]
     fn levels_flatline_at_the_display_floor() {
+        assert_eq!(level_fraction(DISPLAY_FLOOR_DB), 0.0);
+        assert_eq!(level_fraction(-61.0), 0.0);
         assert_eq!(level_fraction(FLOOR_DB), 0.0);
-        assert_eq!(level_fraction(-110.0), 0.0);
-        assert_eq!(level_fraction(-50.0), 0.5);
-        assert_eq!(level_fraction(-85.0), 0.15);
+        assert_eq!(level_fraction(-30.0), 0.5);
+        assert_eq!(level_fraction(-15.0), 0.75);
         assert_eq!(level_fraction(0.0), 1.0);
         assert_eq!(level_fraction(6.0), 1.0);
     }

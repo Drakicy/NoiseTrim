@@ -64,7 +64,7 @@ If a selected audio device disconnects, NoiseTrim retries the same device in the
 | **Noise reduction** | Reduces background noise at the selected strength. |
 | **Auto level** | Adjusts the cleaned mic toward the target marked on its live output meter. |
 
-Switch each stage on or off independently. Echo cancellation and Auto level start **Off** in a fresh profile. With NoiseTrim off, choose the speakers you use for calls under **Speaker device**. Drag the marker on the **Auto level** meter or type a dBFS value to set its target. The output meter and processing graphs show levels from −100 to 0 dBFS.
+Switch each stage on or off independently. Echo cancellation and Auto level start **Off** in a fresh profile. With NoiseTrim off, choose the speakers you use for calls under **Speaker device**. Drag the marker on the **Auto level** meter or type a dBFS value to set its target. The output meter and processing graphs show levels from −60 to 0 dBFS. Quieter levels appear at the bottom of the scale.
 
 ## Signal processing
 
