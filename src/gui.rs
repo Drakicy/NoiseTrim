@@ -43,13 +43,13 @@ const WARNING: Color32 = Color32::from_rgb(255, 181, 139);
 const WINDOW_MARGIN: Margin = Margin::symmetric(18, 12);
 const PROCESSING_WIDTH: f32 = 350.0;
 const PARAMETER_LABEL_WIDTH: f32 = 105.0;
-const PARAMETER_VALUE_WIDTH: f32 = 66.0;
+const PARAMETER_VALUE_WIDTH: f32 = 76.0;
 const CONTROL_ROW_HEIGHT: f32 = 28.0;
 const DEVICE_LABEL_WIDTH: f32 = 100.0;
 const MODE_SWITCH_WIDTH: f32 = 152.0;
 const CONTROL_HEADER_HEIGHT: f32 = 46.0;
 const STAGE_HEADER_HEIGHT: f32 = 28.0;
-const STAGE_GRAPH_HEIGHT: f32 = 95.0;
+const STAGE_GRAPH_HEIGHT: f32 = 78.5;
 const HISTORY: usize = 120;
 const DBFS_TICKS: [(f32, &str); 6] = [
     (FLOOR_DB, "−100"),
@@ -66,6 +66,7 @@ const SETTINGS_KEY: &str = "mic-cleaner-preferences";
 struct Preferences {
     input: Option<String>,
     route: Option<Route>,
+    speaker: Option<String>,
     listeners: BTreeMap<String, String>,
     params: Params,
     power_on: bool,
@@ -94,6 +95,7 @@ impl Default for Preferences {
         Self {
             input: None,
             route: Route::default_route(),
+            speaker: None,
             listeners: BTreeMap::new(),
             params: Params::default(),
             power_on: false,
@@ -301,7 +303,14 @@ impl NoiseTrim {
                     Route::Hardware(output) => self.preferences.listener_for_output(output),
                     Route::VirtualMic => Listener::Continuous,
                 };
-                Session::start_with_listener(input.clone(), route.clone(), listener, params, wake)
+                Session::start_with_speaker(
+                    input.clone(),
+                    route.clone(),
+                    listener,
+                    self.preferences.speaker.clone(),
+                    params,
+                    wake,
+                )
             }
             (Mode::Test, _) => Session::start_listening(input.clone(), params, wake),
             _ => return,
@@ -530,109 +539,99 @@ impl NoiseTrim {
             "Choose the cable’s playback device. In your other app, choose its recording device.";
         #[cfg(not(target_os = "windows"))]
         let output_help = "Where to send processed audio";
-        Frame::new()
-            .inner_margin(Margin::symmetric(14, 0))
-            .show(ui, |ui| {
-                let gap = ui.spacing().item_spacing.x;
-                let width = (ui.available_width() - DEVICE_LABEL_WIDTH - gap).max(0.0);
-                egui::Grid::new("routes")
-                    .num_columns(2)
-                    .spacing(vec2(gap, 7.0))
-                    .show(ui, |ui| {
-                        let mut output_selected = false;
-                        column_label(
-                            ui,
-                            RichText::new("Input device").color(MUTED),
-                            DEVICE_LABEL_WIDTH,
-                        )
-                        .on_hover_text("Microphone to capture");
-                        let input_label = self
-                            .preferences
-                            .input
-                            .as_ref()
-                            .and_then(|id| {
-                                self.devices
-                                    .inputs
-                                    .iter()
-                                    .find(|endpoint| endpoint.id == *id)
+        card().show(ui, |ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let width = (ui.available_width() - DEVICE_LABEL_WIDTH - gap).max(0.0);
+            egui::Grid::new("routes")
+                .num_columns(2)
+                .spacing(vec2(gap, 7.0))
+                .show(ui, |ui| {
+                    let mut output_selected = false;
+                    column_label(
+                        ui,
+                        RichText::new("Input device").color(MUTED),
+                        DEVICE_LABEL_WIDTH,
+                    )
+                    .on_hover_text("Microphone to capture");
+                    let input_label = self
+                        .preferences
+                        .input
+                        .as_ref()
+                        .and_then(|id| {
+                            self.devices
+                                .inputs
+                                .iter()
+                                .find(|endpoint| endpoint.id == *id)
+                        })
+                        .map(|endpoint| endpoint.name.as_str())
+                        .unwrap_or(if self.preferences.input.is_some() {
+                            "Unavailable microphone"
+                        } else {
+                            "Choose microphone"
+                        });
+                    let input = editable(ui, |ui| {
+                        egui::ComboBox::from_id_salt("input-device")
+                            .selected_text(input_label)
+                            .truncate()
+                            .width(width)
+                            .show_ui(ui, |ui| {
+                                if self.devices.inputs.is_empty() {
+                                    ui.label("No microphones found");
+                                }
+                                for endpoint in &self.devices.inputs {
+                                    ui.selectable_value(
+                                        &mut self.preferences.input,
+                                        Some(endpoint.id.clone()),
+                                        &endpoint.name,
+                                    );
+                                }
                             })
-                            .map(|endpoint| endpoint.name.as_str())
-                            .unwrap_or(if self.preferences.input.is_some() {
-                                "Unavailable microphone"
-                            } else {
-                                "Choose microphone"
-                            });
-                        let input = editable(ui, |ui| {
-                            egui::ComboBox::from_id_salt("input-device")
-                                .selected_text(input_label)
-                                .truncate()
-                                .width(width)
-                                .show_ui(ui, |ui| {
-                                    if self.devices.inputs.is_empty() {
-                                        ui.label("No microphones found");
-                                    }
-                                    for endpoint in &self.devices.inputs {
-                                        ui.selectable_value(
-                                            &mut self.preferences.input,
-                                            Some(endpoint.id.clone()),
-                                            &endpoint.name,
-                                        );
-                                    }
-                                })
-                        });
-                        input.response.widget_info(|| {
-                            WidgetInfo::labeled(
-                                WidgetType::ComboBox,
-                                ui.is_enabled(),
-                                "Input device",
-                            )
-                        });
-                        ui.end_row();
-
-                        column_label(
-                            ui,
-                            RichText::new("Output device").color(MUTED),
-                            DEVICE_LABEL_WIDTH,
-                        )
-                        .on_hover_text(output_help);
-                        let output = editable(ui, |ui| {
-                            egui::ComboBox::from_id_salt("output-device")
-                                .selected_text(output_label)
-                                .truncate()
-                                .width(width)
-                                .show_ui(ui, |ui| {
-                                    if let Some(route) = Route::default_route() {
-                                        ui.selectable_value(
-                                            &mut self.preferences.route,
-                                            Some(route.clone()),
-                                            route.label(&[]),
-                                        );
-                                    }
-                                    for endpoint in &self.devices.outputs {
-                                        output_selected |= ui
-                                            .selectable_value(
-                                                &mut self.preferences.route,
-                                                Some(Route::Hardware(endpoint.id.clone())),
-                                                &endpoint.name,
-                                            )
-                                            .clicked();
-                                    }
-                                })
-                        });
-                        output.response.widget_info(|| {
-                            WidgetInfo::labeled(
-                                WidgetType::ComboBox,
-                                ui.is_enabled(),
-                                "Output device",
-                            )
-                        });
-                        ui.end_row();
-                        if output_selected {
-                            self.select_paired_listener();
-                        }
-                        self.listener_picker(ui, width);
                     });
-            });
+                    input.response.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::ComboBox, ui.is_enabled(), "Input device")
+                    });
+                    ui.end_row();
+
+                    column_label(
+                        ui,
+                        RichText::new("Output device").color(MUTED),
+                        DEVICE_LABEL_WIDTH,
+                    )
+                    .on_hover_text(output_help);
+                    let output = editable(ui, |ui| {
+                        egui::ComboBox::from_id_salt("output-device")
+                            .selected_text(output_label)
+                            .truncate()
+                            .width(width)
+                            .show_ui(ui, |ui| {
+                                if let Some(route) = Route::default_route() {
+                                    ui.selectable_value(
+                                        &mut self.preferences.route,
+                                        Some(route.clone()),
+                                        route.label(&[]),
+                                    );
+                                }
+                                for endpoint in &self.devices.outputs {
+                                    output_selected |= ui
+                                        .selectable_value(
+                                            &mut self.preferences.route,
+                                            Some(Route::Hardware(endpoint.id.clone())),
+                                            &endpoint.name,
+                                        )
+                                        .clicked();
+                                }
+                            })
+                    });
+                    output.response.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::ComboBox, ui.is_enabled(), "Output device")
+                    });
+                    ui.end_row();
+                    if output_selected {
+                        self.select_paired_listener();
+                    }
+                    self.listener_picker(ui, width);
+                });
+        });
     }
 
     fn listener_picker(&mut self, ui: &mut Ui, width: f32) {
@@ -653,12 +652,17 @@ impl NoiseTrim {
         )
         .on_hover_text(help);
         if built_in {
-            ui.add_sized(
-                vec2(width, ui.spacing().interact_size.y),
-                egui::Label::new(Route::VirtualMic.label(&[])).truncate(),
-            )
-            .labelled_by(label.id)
-            .on_hover_text(help);
+            Frame::new()
+                .inner_margin(Margin::symmetric(9, 0))
+                .show(ui, |ui| {
+                    column_label(
+                        ui,
+                        RichText::new(Route::VirtualMic.label(&[])),
+                        width - 18.0,
+                    )
+                    .labelled_by(label.id)
+                    .on_hover_text(help);
+                });
             ui.end_row();
             return;
         }
@@ -727,15 +731,73 @@ impl NoiseTrim {
         ui.label(RichText::new("Output").size(12.0).color(MUTED));
     }
 
+    fn speaker_picker(&mut self, ui: &mut Ui) {
+        let endpoints = self.devices.echo_speakers.iter().filter(|endpoint| {
+            !matches!(&self.preferences.route, Some(Route::Hardware(out)) if *out == endpoint.id)
+        });
+        let selected = &mut self.preferences.speaker;
+        let label = match selected {
+            Some(id) => endpoints
+                .clone()
+                .find(|endpoint| endpoint.id == *id)
+                .map_or("Speaker unavailable", |endpoint| endpoint.name.as_str()),
+            None => "System default",
+        };
+        let unavailable = self.mode == Mode::On
+            && self.preferences.params.echo_cancel
+            && self.session.as_ref().is_some_and(|session| {
+                session.state == State::Running && !session.echo_reference_ready()
+            });
+        let help = if unavailable {
+            "The playback reference is unavailable. Switch the microphone off to change the speaker device."
+        } else if self.session.is_some() {
+            "Switch the microphone off to change the speaker device."
+        } else {
+            "Choose where you hear the call or other audio that leaks into the mic."
+        };
+        control_row(ui, |ui| {
+            let name = parameter_label(ui, "Speaker device").on_hover_text(help);
+            let width = ui.available_width();
+            ui.add_enabled_ui(self.session.is_none(), |ui| {
+                editable(ui, |ui| {
+                    egui::ComboBox::from_id_salt("echo-speaker")
+                        .selected_text(if unavailable {
+                            "Speaker unavailable"
+                        } else {
+                            label
+                        })
+                        .truncate()
+                        .width(width)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(selected, None, "System default");
+                            for endpoint in endpoints {
+                                ui.selectable_value(
+                                    selected,
+                                    Some(endpoint.id.clone()),
+                                    &endpoint.name,
+                                );
+                            }
+                        })
+                        .response
+                        .labelled_by(name.id)
+                        .on_disabled_hover_text(help)
+                        .on_hover_text(help);
+                });
+            });
+        });
+    }
+
     fn stages(&mut self, ui: &mut Ui) {
+        card().show(ui, |ui| {
+            stage_header(
+                ui,
+                "Echo cancellation",
+                &mut self.preferences.params.echo_cancel,
+            );
+            graph(ui, &self.history, 0);
+            self.speaker_picker(ui);
+        });
         let params = &mut self.preferences.params;
-        stage(
-            ui,
-            &self.history,
-            0,
-            |ui| stage_header(ui, "Echo cancellation", &mut params.echo_cancel),
-            |_| {},
-        );
         card().show(ui, |ui| {
             stage_header(ui, "Low-cut filter", &mut params.high_pass);
             slider(
@@ -746,23 +808,16 @@ impl NoiseTrim {
                     .suffix(" Hz"),
             );
         });
-        stage(
-            ui,
-            &self.history,
-            1,
-            |ui| stage_header(ui, "Noise reduction", &mut params.denoise),
-            |ui| {
-                slider(
-                    ui,
-                    "Strength",
-                    egui::Slider::new(&mut params.attenuation, 0..=FULL_ATTENUATION_DB)
-                        .suffix(" dB"),
-                )
-                .on_hover_text(
-                    "0 dB bypasses noise reduction. 100 dB applies full noise reduction.",
-                );
-            },
-        );
+        card().show(ui, |ui| {
+            stage_header(ui, "Noise reduction", &mut params.denoise);
+            graph(ui, &self.history, 1);
+            slider(
+                ui,
+                "Strength",
+                egui::Slider::new(&mut params.attenuation, 0..=FULL_ATTENUATION_DB).suffix(" dB"),
+            )
+            .on_hover_text("0 dB bypasses noise reduction. 100 dB applies full noise reduction.");
+        });
         card().show(ui, |ui| {
             stage_header(ui, "Auto gain", &mut params.auto_gain);
             slider(
@@ -803,10 +858,11 @@ impl NoiseTrim {
                 + 2.0 * ui.spacing().button_padding.y)
                 .max(ui.spacing().interact_size.y);
             let warning_height = if self.startup_error.is_some() { 18.0 } else { 0.0 };
-            let footer_gap = 16.0;
+            let footer_gap = 22.0;
             let content_height = 2.0 * CONTROL_ROW_HEIGHT + 2.0 * button_height
-                + 5.0 * ui.spacing().item_spacing.y + warning_height + footer_gap;
-            let row_gap = ((ui.available_height() - content_height) / 2.0).max(0.0);
+                + 4.0 * ui.spacing().item_spacing.y + warning_height + footer_gap;
+            let group_gap = (ui.available_height() - content_height).max(0.0);
+            ui.add_space(group_gap * 0.25);
             control_row(ui, |ui| {
                 let label = "Start with the system";
                 ui.label(label);
@@ -828,7 +884,7 @@ impl NoiseTrim {
             }
 
             let updates_supported = self.updates.status != Status::Unsupported;
-            ui.add_space(row_gap);
+            ui.add_space(group_gap * 0.75);
             control_row(ui, |ui| {
                 ui.label("Check for updates automatically");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -843,7 +899,6 @@ impl NoiseTrim {
                     }
                 });
             });
-            ui.add_space(row_gap);
             let check_row = ui.horizontal(|ui| {
                 if matches!(self.updates.status, Status::Available(_)) {
                     if ui.add(Button::new(RichText::new("Update now").color(BG).strong()).fill(OUT))
@@ -1221,20 +1276,6 @@ fn stage_header(ui: &mut Ui, title: &str, enabled: &mut bool) {
     );
 }
 
-fn stage(
-    ui: &mut Ui,
-    history: &VecDeque<Levels>,
-    index: usize,
-    header: impl FnOnce(&mut Ui),
-    controls: impl FnOnce(&mut Ui),
-) {
-    card().show(ui, |ui| {
-        header(ui);
-        graph(ui, history, index);
-        controls(ui);
-    });
-}
-
 fn graph(ui: &mut Ui, history: &VecDeque<Levels>, stage: usize) {
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), STAGE_GRAPH_HEIGHT),
@@ -1332,6 +1373,7 @@ mod tests {
             assert_eq!(old.params.gain_target_dbfs, -20);
             assert!(!old.params.denoise && !old.params.auto_gain && !old.params.echo_cancel);
             assert!(!old.automatic_update_checks);
+            assert_eq!(old.speaker, None);
             assert_eq!(
                 old.listeners.get("playback").map(String::as_str),
                 Some("recorder")
@@ -1339,6 +1381,7 @@ mod tests {
 
             assert!(old.listener_for_output("always-on") == Listener::default());
             old.params.echo_cancel = true;
+            old.speaker = Some("speakers".into());
             old.params.auto_gain = true;
             old.params.gain_target_dbfs = -23;
             old.set_listener_for_output(
@@ -1350,6 +1393,7 @@ mod tests {
             let current: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
             assert_eq!(current.params.attenuation, 19);
             assert_eq!(current.params.gain_target_dbfs, -23);
+            assert_eq!(current.speaker.as_deref(), Some("speakers"));
             assert!(current.params.echo_cancel && current.params.auto_gain);
             assert!(current.listener_for_output("always-on") == Listener::default());
             assert!(current.listener_for_output("new-cable") == Listener::default());

@@ -6,7 +6,7 @@ use cpal::HostId;
 use super::*;
 use crate::dsp::echo::EchoCancellation;
 
-/// The speaker reference follows the default playback device while capture is running.
+/// Opens the selected speaker reference while microphone capture is running.
 #[derive(Default)]
 pub(super) struct EchoReference {
     current: Option<ReferenceStream>,
@@ -14,7 +14,13 @@ pub(super) struct EchoReference {
 }
 
 impl EchoReference {
-    pub(super) fn update(&mut self, enabled: bool, output: Option<&str>, now: Instant) {
+    pub(super) fn update(
+        &mut self,
+        enabled: bool,
+        selected_speaker: Option<&str>,
+        output: Option<&str>,
+        now: Instant,
+    ) {
         if !enabled {
             *self = Self::default();
             return;
@@ -23,13 +29,17 @@ impl EchoReference {
             return;
         }
         self.next_check = Some(now + Duration::from_secs(1));
-        let usable = cpal::default_host()
-            .default_output_device()
-            .and_then(|speaker| {
-                let id = speaker.id().ok()?;
-                (selectable(&id, false) && !output.is_some_and(|out| id.to_string() == out))
-                    .then_some((speaker, id))
-            });
+        let speaker = match selected_speaker {
+            Some(id) => device(id, false).ok(),
+            None => cpal::default_host().default_output_device(),
+        };
+        let usable = speaker.and_then(|speaker| {
+            let id = speaker.id().ok()?;
+            (supports(&id)
+                && selectable(&id, false)
+                && !output.is_some_and(|out| id.to_string() == out))
+            .then_some((speaker, id))
+        });
         let Some((speaker, id)) = usable else {
             self.current = None;
             return;
@@ -43,6 +53,10 @@ impl EchoReference {
         }
         self.current = None;
         self.current = ReferenceStream::open(speaker, id).ok();
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.current.is_some()
     }
 
     pub(super) fn process(&mut self, mic: &Frame) -> Option<Frame> {
@@ -150,6 +164,18 @@ impl ReferenceStream {
             *right = b;
         }
         self.echo.process(&render, mic)
+    }
+}
+
+pub(super) fn supports(id: &DeviceId) -> bool {
+    #[cfg(target_os = "windows")]
+    return id.host() == HostId::Wasapi;
+    #[cfg(target_os = "linux")]
+    return id.host() == HostId::PulseAudio;
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = id;
+        false
     }
 }
 

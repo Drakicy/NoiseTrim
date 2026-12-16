@@ -134,6 +134,7 @@ pub struct Devices {
     pub inputs: Vec<Endpoint>,
     pub outputs: Vec<Endpoint>,
     pub listeners: Vec<Endpoint>,
+    pub echo_speakers: Vec<Endpoint>,
     pub default_input: Option<String>,
 }
 
@@ -159,18 +160,21 @@ impl Devices {
                 }
             }
         }
-        let outputs = host
-            .output_devices()
-            .into_iter()
-            .flatten()
-            .filter_map(|device| {
-                let id = device.id().ok()?;
-                selectable(&id, false).then(|| Endpoint {
+        let mut outputs = Vec::new();
+        let mut echo_speakers = Vec::new();
+        for device in host.output_devices().into_iter().flatten() {
+            let Ok(id) = device.id() else { continue };
+            if selectable(&id, false) {
+                let endpoint = Endpoint {
                     id: id.to_string(),
                     name: device.to_string(),
-                })
-            })
-            .collect();
+                };
+                if echo_reference::supports(&id) {
+                    echo_speakers.push(endpoint.clone());
+                }
+                outputs.push(endpoint);
+            }
+        }
         let default_input = host
             .default_input_device()
             .and_then(|device| {
@@ -184,6 +188,7 @@ impl Devices {
             inputs,
             outputs,
             listeners,
+            echo_speakers,
             default_input,
         }
     }
@@ -300,6 +305,7 @@ impl Controls {
 struct Meters {
     enabled: AtomicBool,
     output: AtomicU32,
+    echo_reference_ready: AtomicBool,
     underruns: AtomicU32,
     input_dropped: AtomicU32,
     output_dropped: AtomicU32,
@@ -314,6 +320,7 @@ impl Meters {
         Self {
             enabled: AtomicBool::new(true),
             output: AtomicU32::new(FLOOR_DB.to_bits()),
+            echo_reference_ready: AtomicBool::new(false),
             underruns: AtomicU32::new(0),
             input_dropped: AtomicU32::new(0),
             output_dropped: AtomicU32::new(0),
@@ -367,6 +374,17 @@ impl Session {
         params: Params,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
+        Self::start_with_speaker(input, route, listener, None, params, wake_ui)
+    }
+
+    pub fn start_with_speaker(
+        input: String,
+        route: Route,
+        listener: Listener,
+        speaker: Option<String>,
+        params: Params,
+        wake_ui: impl Fn() + Send + 'static,
+    ) -> Result<Self> {
         if let Listener::Device(listener) = &listener {
             ensure!(
                 *listener != input,
@@ -377,7 +395,7 @@ impl Session {
                 "Choose a playback device for this listener"
             );
         }
-        Self::launch(input, Some(route), listener, params, wake_ui)
+        Self::launch(input, Some(route), listener, speaker, params, wake_ui)
     }
 
     pub fn start_listening(
@@ -385,13 +403,14 @@ impl Session {
         params: Params,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        Self::launch(input, None, Listener::Continuous, params, wake_ui)
+        Self::launch(input, None, Listener::Continuous, None, params, wake_ui)
     }
 
     fn launch(
         input: String,
         route: Option<Route>,
         listener: Listener,
+        speaker: Option<String>,
         params: Params,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
@@ -404,6 +423,7 @@ impl Session {
             stop: stop.clone(),
             controls: controls.clone(),
             meters: meters.clone(),
+            speaker,
             notify,
             telemetry,
             wake_ui: Box::new(wake_ui),
@@ -471,6 +491,10 @@ impl Session {
         }
     }
 
+    pub fn echo_reference_ready(&self) -> bool {
+        self.meters.echo_reference_ready.load(Relaxed)
+    }
+
     pub fn dropouts(&self) -> Dropouts {
         Dropouts {
             underruns: self.meters.underruns.load(Relaxed),
@@ -506,6 +530,7 @@ struct Worker {
     stop: Arc<AtomicBool>,
     controls: Arc<Controls>,
     meters: Arc<Meters>,
+    speaker: Option<String>,
     notify: mpsc::Sender<Message>,
     telemetry: Producer<Levels>,
     wake_ui: Box<dyn Fn() + Send>,
@@ -549,6 +574,9 @@ impl Worker {
 
     fn set_state(&mut self, state: State) {
         if self.state != state {
+            if state != State::Running {
+                self.meters.echo_reference_ready.store(false, Relaxed);
+            }
             self.state = state;
             self.report(Message::State(state));
         }
@@ -620,7 +648,7 @@ impl Worker {
                 let next_state = if demand {
                     if active.is_none() {
                         routing.check_endpoint()?;
-                        match self.open_streams(input, routing, template, params.echo_cancel) {
+                        match self.open_streams(input, routing, template) {
                             Ok(streams) => {
                                 active = Some(streams);
                                 #[cfg(target_os = "windows")]
@@ -649,16 +677,21 @@ impl Worker {
                 let processed = streams.check(&self.meters, now).and_then(|()| {
                     streams.echo.update(
                         params.echo_cancel && !matches!(routing, Routing::DefaultOutput),
+                        self.speaker.as_deref(),
                         routing.output_id(),
                         now,
                     );
-                    streams.capture.tick(
+                    let result = streams.capture.tick(
                         params,
                         &self.meters,
                         &mut self.telemetry,
                         &mut streams.echo,
                         |audio| streams.output.write(audio),
-                    )
+                    );
+                    self.meters
+                        .echo_reference_ready
+                        .store(streams.echo.ready(), Relaxed);
+                    result
                 });
                 match processed {
                     Ok(true) => {
@@ -685,20 +718,9 @@ impl Worker {
         Ok(())
     }
 
-    fn open_streams(
-        &self,
-        input: &str,
-        routing: &Routing,
-        template: &Pipeline,
-        echo_enabled: bool,
-    ) -> Result<Streams> {
+    fn open_streams(&self, input: &str, routing: &Routing, template: &Pipeline) -> Result<Streams> {
         let input = device(input, true).context("Find the selected microphone")?;
-        let mut echo = echo_reference::EchoReference::default();
-        echo.update(
-            echo_enabled && !matches!(routing, Routing::DefaultOutput),
-            routing.output_id(),
-            Instant::now(),
-        );
+        let echo = echo_reference::EchoReference::default();
         #[cfg(native_pipewire)]
         if let Routing::Native(source) = routing {
             let pipeline = template.clone();
