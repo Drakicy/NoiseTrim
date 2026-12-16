@@ -5,7 +5,8 @@ use std::{
 
 use eframe::egui::{
     self, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect,
-    Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, pos2,
+    vec2,
 };
 use serde::{Deserialize, Serialize};
 
@@ -40,16 +41,28 @@ const OUT: Color32 = Color32::from_rgb(92, 224, 184);
 const INPUT_FILL: Color32 = Color32::from_rgba_unmultiplied_const(IN.r(), IN.g(), IN.b(), 80);
 const OUTPUT_LINE_WIDTH: f32 = 2.5;
 const WARNING: Color32 = Color32::from_rgb(255, 181, 139);
+const SURFACE_RADIUS: CornerRadius = CornerRadius::same(8);
+const SWITCH_MARGIN: i8 = 2;
+const SWITCH_BORDER: u8 = 1;
+const SWITCH_PADDING: f32 = 2.0 * (SWITCH_MARGIN as f32 + SWITCH_BORDER as f32);
+const SWITCH_SEGMENT_GAP: f32 = 2.0;
+const ON_OFF_SEGMENT_SIZE: Vec2 = vec2(37.0, 22.0);
+const SWITCH_SEGMENT_RADIUS: CornerRadius =
+    CornerRadius::same(SURFACE_RADIUS.nw - SWITCH_MARGIN as u8 - SWITCH_BORDER);
 const WINDOW_MARGIN: Margin = Margin::symmetric(18, 12);
 const PROCESSING_WIDTH: f32 = 350.0;
 const PARAMETER_LABEL_WIDTH: f32 = 105.0;
-const PARAMETER_VALUE_WIDTH: f32 = 76.0;
+const PARAMETER_VALUE_WIDTH: f32 =
+    2.0 * ON_OFF_SEGMENT_SIZE.x + SWITCH_SEGMENT_GAP + SWITCH_PADDING;
 const CONTROL_ROW_HEIGHT: f32 = 28.0;
 const DEVICE_LABEL_WIDTH: f32 = 100.0;
-const MODE_SWITCH_WIDTH: f32 = 152.0;
-const CONTROL_HEADER_HEIGHT: f32 = 46.0;
+const MODE_SEGMENT_SIZE: Vec2 = vec2(47.0, 31.0);
+const MODE_SWITCH_WIDTH: f32 =
+    3.0 * MODE_SEGMENT_SIZE.x + 2.0 * SWITCH_SEGMENT_GAP + SWITCH_PADDING;
+const CONTROL_HEADER_HEIGHT: f32 = 39.0;
 const STAGE_HEADER_HEIGHT: f32 = 28.0;
-const STAGE_GRAPH_HEIGHT: f32 = 78.5;
+const STAGE_TITLE_SIZE: f32 = 15.0;
+const STAGE_GRAPH_HEIGHT: f32 = 90.5;
 const HISTORY: usize = 120;
 const DBFS_TICKS: [(f32, &str); 6] = [
     (FLOOR_DB, "−100"),
@@ -139,6 +152,8 @@ impl NoiseTrim {
         visuals.override_text_color = Some(TEXT);
         visuals.panel_fill = BG;
         visuals.window_fill = CARD;
+        visuals.window_corner_radius = SURFACE_RADIUS;
+        visuals.menu_corner_radius = SURFACE_RADIUS;
         visuals.window_stroke = Stroke::new(1.0, BORDER);
         visuals.extreme_bg_color = BG;
         visuals.selection.bg_fill = Color32::from_rgb(49, 64, 106);
@@ -157,7 +172,7 @@ impl NoiseTrim {
             &mut visuals.widgets.active,
             &mut visuals.widgets.open,
         ] {
-            widget.corner_radius = CornerRadius::same(6);
+            widget.corner_radius = SURFACE_RADIUS;
         }
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         cc.egui_ctx.set_visuals(visuals);
@@ -377,6 +392,12 @@ impl NoiseTrim {
         let gap = 14.0;
         let available = ui.available_width() - gap;
         let controls = available - PROCESSING_WIDTH;
+        // The extra space can be used by a warning when one needs to be shown.
+        let section_gap = if self.error.is_some() || self.startup_error.is_some() {
+            0.0
+        } else {
+            7.0
+        };
         let height = ui
             .available_height()
             .min(WINDOW_HEIGHT - WINDOW_MARGIN.sum().y);
@@ -402,10 +423,10 @@ impl NoiseTrim {
                         );
                         ui.add_space(2.0);
                         if draw_controls {
-                            self.controls(ui);
+                            self.controls(ui, section_gap);
                             self.app_settings(ui);
                         } else {
-                            self.stages(ui);
+                            self.stages(ui, section_gap);
                         }
                     },
                 );
@@ -418,13 +439,7 @@ impl NoiseTrim {
         ui.label(RichText::new(APP_NAME).size(21.0).strong());
     }
 
-    fn controls(&mut self, ui: &mut Ui) {
-        // The extra space can be used by a warning when one needs to be shown.
-        let section_gap = if self.error.is_some() || self.startup_error.is_some() {
-            0.0
-        } else {
-            7.0
-        };
+    fn controls(&mut self, ui: &mut Ui, section_gap: f32) {
         let state = self.state();
         let (title, help, status) = match state {
             Some(State::Starting) => ("Starting…", "Preparing the audio models", IN),
@@ -480,33 +495,22 @@ impl NoiseTrim {
         };
 
         card().show(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), CONTROL_HEADER_HEIGHT),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    let (dot, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 3.5, status);
-                    let title_width = (ui.available_width() - MODE_SWITCH_WIDTH - 8.0).max(0.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(title_width, CONTROL_HEADER_HEIGHT),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_min_width(title_width);
-                            ui.add(
-                                egui::Label::new(RichText::new(title).size(17.0).strong())
-                                    .truncate(),
-                            );
-                        },
-                    );
-                    if let Some(mode) =
-                        mode_switch(ui, self.mode, self.can_start(), self.has_input())
-                    {
-                        self.set_mode(mode);
-                        ui.ctx().request_repaint();
-                    }
-                },
-            );
-            ui.label(RichText::new(help).color(MUTED).size(12.0));
+            let row_size = vec2(ui.available_width(), CONTROL_HEADER_HEIGHT);
+            ui.set_min_size(row_size);
+            ui.allocate_ui_with_layout(row_size, Layout::left_to_right(Align::Center), |ui| {
+                let (dot, response) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.5, status);
+                response.on_hover_text(help);
+                let title_width =
+                    (ui.available_width() - MODE_SWITCH_WIDTH - ui.spacing().item_spacing.x)
+                        .max(0.0);
+                column_label(ui, RichText::new(title).size(17.0).strong(), title_width)
+                    .on_hover_text(help);
+                if let Some(mode) = mode_switch(ui, self.mode, self.can_start(), self.has_input()) {
+                    self.set_mode(mode);
+                    ui.ctx().request_repaint();
+                }
+            });
         });
         if let Some(error) = &self.error {
             ui.add(egui::Label::new(RichText::new(error).size(12.0).color(WARNING)).truncate())
@@ -522,6 +526,7 @@ impl NoiseTrim {
                 self.meter,
                 self.state() == Some(State::Running),
                 self.session.as_ref().map(Session::dropouts),
+                &mut self.preferences.params,
             );
         });
         ui.add_space(section_gap);
@@ -787,16 +792,19 @@ impl NoiseTrim {
         });
     }
 
-    fn stages(&mut self, ui: &mut Ui) {
+    fn stages(&mut self, ui: &mut Ui, section_gap: f32) {
+        // Share the height of the two card gaps between the graphs.
+        let graph_height = STAGE_GRAPH_HEIGHT - section_gap;
         card().show(ui, |ui| {
             stage_header(
                 ui,
                 "Echo cancellation",
                 &mut self.preferences.params.echo_cancel,
             );
-            graph(ui, &self.history, 0);
+            graph(ui, &self.history, 0, graph_height);
             self.speaker_picker(ui);
         });
+        ui.add_space(section_gap);
         let params = &mut self.preferences.params;
         card().show(ui, |ui| {
             stage_header(ui, "Rumble filter", &mut params.high_pass)
@@ -809,29 +817,16 @@ impl NoiseTrim {
                     .suffix(" Hz"),
             );
         });
+        ui.add_space(section_gap);
         card().show(ui, |ui| {
             stage_header(ui, "Noise reduction", &mut params.denoise);
-            graph(ui, &self.history, 1);
+            graph(ui, &self.history, 1, graph_height);
             slider(
                 ui,
                 "Strength",
                 egui::Slider::new(&mut params.attenuation, 0..=FULL_ATTENUATION_DB).suffix(" dB"),
             )
             .on_hover_text("0 dB bypasses noise reduction. 100 dB applies full noise reduction.");
-        });
-        card().show(ui, |ui| {
-            stage_header(ui, "Auto level", &mut params.auto_gain)
-                .on_hover_text("Keeps your microphone volume more consistent.");
-            slider(
-                ui,
-                "Target level",
-                egui::Slider::new(
-                    &mut params.gain_target_dbfs,
-                    MIN_GAIN_TARGET_DBFS..=MAX_GAIN_TARGET_DBFS,
-                )
-                .suffix(" dBFS"),
-            )
-            .on_hover_text("Target average level for the cleaned microphone.");
         });
     }
 
@@ -858,12 +853,12 @@ impl NoiseTrim {
             let height = ui.available_height();
             ui.set_min_height(height);
             ui.spacing_mut().item_spacing.y = 0.0;
-            let row_gap = (height / 4.0 - CONTROL_ROW_HEIGHT).max(0.0);
-            let action_size = vec2(
+            let row_gap = ((height - 4.0 * CONTROL_ROW_HEIGHT) / 4.0).max(0.0);
+            let update_size = vec2(110.0, CONTROL_ROW_HEIGHT);
+            let footer_size = vec2(
                 (ui.available_width() - ui.spacing().item_spacing.x) * 0.5,
                 CONTROL_ROW_HEIGHT,
             );
-            ui.add_space(row_gap * 0.5);
             control_row(ui, |ui| {
                 let label = "Start with the system";
                 ui.label(label);
@@ -873,10 +868,10 @@ impl NoiseTrim {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let enabled = self.startup_enabled.unwrap_or(false);
-                    if ui.add_enabled_ui(startup::SUPPORTED && self.startup_enabled.is_some(), |ui| {
-                        on_off(ui, label, enabled)
-                    }).inner.on_hover_text("Start NoiseTrim in the system tray when you sign in.").clicked() {
-                        match startup::set_enabled(!enabled) {
+                    if let Some(next) = ui.add_enabled_ui(startup::SUPPORTED && self.startup_enabled.is_some(), |ui| {
+                        on_off(ui, label, enabled, "Start NoiseTrim in the system tray when you sign in.")
+                    }).inner {
+                        match startup::set_enabled(next) {
                             Ok(()) => self.refresh_startup_setting(),
                             Err(error) => self.startup_error = Some(format!("{error:#}")),
                         }
@@ -890,26 +885,26 @@ impl NoiseTrim {
                 ui.label("Check for updates automatically");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let enabled = self.preferences.automatic_update_checks;
-                    if ui.add_enabled_ui(updates_supported, |ui| {
-                        on_off(ui, "Check for updates automatically", enabled)
-                    }).inner.clicked() {
-                        self.preferences.automatic_update_checks = !enabled;
-                        if !enabled {
+                    if let Some(next) = ui.add_enabled_ui(updates_supported, |ui| {
+                        on_off(ui, "Check for updates automatically", enabled, "Check for a new NoiseTrim release.")
+                    }).inner {
+                        self.preferences.automatic_update_checks = next;
+                        if next {
                             self.check_updates(ui.ctx());
                         }
                     }
                 });
             });
             ui.add_space(row_gap);
-            control_row(ui, |ui| {
-                if matches!(self.updates.status, Status::Available(_)) {
-                    if ui.add(Button::new(RichText::new("Update now").color(BG).strong()).fill(OUT).min_size(action_size))
-                        .on_hover_text("Download, install, and restart NoiseTrim.")
-                        .clicked()
-                    {
+            let update_button = control_row(ui, |ui| {
+                let button = if matches!(self.updates.status, Status::Available(_)) {
+                    let button = ui.add(Button::new(RichText::new("Update now").color(BG).strong()).fill(OUT).min_size(update_size))
+                        .on_hover_text("Download, install, and restart NoiseTrim.");
+                    if button.clicked() {
                         let ctx = ui.ctx().clone();
                         self.updates.download(move || ctx.request_repaint());
                     }
+                    button
                 } else {
                     let (label, enabled) = match self.updates.status {
                         Status::Downloading => ("Updating…", false),
@@ -917,10 +912,12 @@ impl NoiseTrim {
                         Status::Checking | Status::Unsupported => ("Check now", false),
                         _ => ("Check now", true),
                     };
-                    if ui.add_enabled(enabled, Button::new(label).min_size(action_size)).clicked() {
+                    let button = ui.add_enabled(enabled, Button::new(label).min_size(update_size));
+                    if button.clicked() {
                         self.check_updates(ui.ctx());
                     }
-                }
+                    button
+                };
                 let status = match &self.updates.status {
                     Status::Idle => "Ready to check for updates".into(),
                     Status::Checking => "Checking GitHub…".into(),
@@ -942,19 +939,23 @@ impl NoiseTrim {
                 } else {
                     ui.add(egui::Label::new(RichText::new(status).color(MUTED).size(12.0)).truncate().show_tooltip_when_elided(true));
                 }
+                button.rect
             });
 
-            let divider_y = ui.cursor().top() + row_gap * 0.5;
-            ui.painter().hline(ui.max_rect().x_range(), divider_y, Stroke::new(1.0, BORDER));
-            ui.add_space(row_gap);
-            control_row(ui, |ui| {
-                if ui.add_enabled(self.session.is_none(), Button::new("Refresh devices").min_size(action_size)).clicked() {
+            ui.add_space(2.0 * row_gap);
+            let footer = control_row(ui, |ui| {
+                let refresh = ui.add_enabled(self.session.is_none(), Button::new("Refresh devices").min_size(footer_size));
+                if refresh.clicked() {
                     self.refresh_devices();
                 }
-                if ui.add(Button::new("Reset processing").min_size(action_size)).clicked() {
+                let reset = ui.add(Button::new("Reset processing").min_size(footer_size));
+                if reset.clicked() {
                     self.preferences.params = Params::default();
                 }
+                refresh.rect.union(reset.rect)
             });
+            let divider_y = (update_button.bottom() + footer.top()) * 0.5;
+            ui.painter().hline(footer.x_range(), divider_y, Stroke::new(1.0, BORDER));
         });
     }
 }
@@ -1018,149 +1019,246 @@ fn card() -> Frame {
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(12)
-        .inner_margin(Margin::symmetric(13, 8))
+        .corner_radius(SURFACE_RADIUS)
+        .inner_margin(Margin::symmetric(7, 8))
+}
+
+struct SwitchOption<T> {
+    value: T,
+    label: &'static str,
+    fill: Color32,
+    available: bool,
+    help: &'static str,
+}
+
+fn segmented_switch<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    name: &str,
+    current: T,
+    options: &[SwitchOption<T>],
+    segment: Vec2,
+) -> Option<T> {
+    let width = options.len() as f32 * segment.x
+        + options.len().saturating_sub(1) as f32 * SWITCH_SEGMENT_GAP;
+    ui.allocate_ui_with_layout(
+        vec2(width + SWITCH_PADDING, segment.y + SWITCH_PADDING),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            Frame::new()
+                .fill(BG)
+                .stroke(Stroke::new(f32::from(SWITCH_BORDER), BORDER))
+                .corner_radius(SURFACE_RADIUS)
+                .inner_margin(SWITCH_MARGIN)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = SWITCH_SEGMENT_GAP;
+                    ui.spacing_mut().interact_size = segment;
+                    ui.spacing_mut().button_padding = vec2(4.0, 3.0);
+                    let mut next = None;
+                    for option in options {
+                        let selected = option.value == current;
+                        let text = if !selected {
+                            MUTED
+                        } else if option.fill == BORDER {
+                            TEXT
+                        } else {
+                            BG
+                        };
+                        let button = Button::new(
+                            RichText::new(option.label).size(12.0).strong().color(text),
+                        )
+                        .min_size(segment)
+                        .corner_radius(SWITCH_SEGMENT_RADIUS)
+                        .fill(if selected { option.fill } else { BG })
+                        .stroke(Stroke::NONE);
+                        let available = ui.is_enabled() && (option.available || selected);
+                        let response = ui
+                            .add_enabled(available, button)
+                            .on_hover_text(option.help)
+                            .on_disabled_hover_text(option.help);
+                        response.widget_info(|| {
+                            WidgetInfo::selected(
+                                WidgetType::RadioButton,
+                                available,
+                                selected,
+                                format!("{name} {}", option.label),
+                            )
+                        });
+                        if response.has_focus() || response.hovered() && !selected {
+                            ui.painter().rect_stroke(
+                                response.rect,
+                                SWITCH_SEGMENT_RADIUS,
+                                Stroke::new(1.0, IN),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        if response.clicked() && !selected {
+                            next = Some(option.value);
+                        }
+                    }
+                    next
+                })
+                .inner
+        },
+    )
+    .inner
 }
 
 fn mode_switch(ui: &mut Ui, current: Mode, can_route: bool, can_listen: bool) -> Option<Mode> {
-    Frame::new()
-        .fill(BG)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(18)
-        .inner_margin(4)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                ui.spacing_mut().button_padding = vec2(4.0, 3.0);
-                let mut next = None;
-                for (mode, label, accent, available, help) in [
-                    (
-                        Mode::Off,
-                        "Off",
-                        BORDER,
-                        true,
-                        "Close microphone and playback streams.",
-                    ),
-                    (
-                        Mode::On,
-                        "On",
-                        OUT,
-                        can_route,
-                        "Send cleaned audio to the selected output.",
-                    ),
-                    (
-                        Mode::Test,
-                        "Test",
-                        LISTEN_COLOR,
-                        can_listen,
-                        "Play cleaned audio through the default output.",
-                    ),
-                ] {
-                    let selected = mode == current;
-                    let color = match (selected, mode) {
-                        (true, Mode::On | Mode::Test) => BG,
-                        _ => TEXT,
-                    };
-                    let button = Button::new(RichText::new(label).size(12.0).strong().color(color))
-                        .min_size(vec2(46.0, 27.0))
-                        .corner_radius(13)
-                        .fill(if selected { accent } else { BG })
-                        .stroke(Stroke::NONE);
-                    let response = ui
-                        .add_enabled(available || selected, button)
-                        .on_hover_text(help);
-                    response.widget_info(|| {
-                        WidgetInfo::selected(
-                            WidgetType::RadioButton,
-                            available || selected,
-                            selected,
-                            label,
-                        )
-                    });
-                    if response.has_focus() || response.hovered() && !selected {
-                        ui.painter().rect_stroke(
-                            response.rect,
-                            13,
-                            Stroke::new(1.0, IN),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    if response.clicked() {
-                        next = Some(mode);
-                    }
-                }
-                next
-            })
-            .inner
-        })
-        .inner
+    segmented_switch(
+        ui,
+        "Microphone",
+        current,
+        &[
+            SwitchOption {
+                value: Mode::Off,
+                label: "Off",
+                fill: BORDER,
+                available: true,
+                help: "Close microphone and playback streams.",
+            },
+            SwitchOption {
+                value: Mode::On,
+                label: "On",
+                fill: OUT,
+                available: can_route,
+                help: "Send cleaned audio to the selected output.",
+            },
+            SwitchOption {
+                value: Mode::Test,
+                label: "Test",
+                fill: LISTEN_COLOR,
+                available: can_listen,
+                help: "Play cleaned audio through the default output.",
+            },
+        ],
+        MODE_SEGMENT_SIZE,
+    )
 }
 
 fn level_fraction(db: f32) -> f32 {
     ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0)
 }
 
-fn level_meter(ui: &mut Ui, db: f32, running: bool, dropouts: Option<Dropouts>) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Output level").strong());
+fn level_meter(
+    ui: &mut Ui,
+    db: f32,
+    running: bool,
+    dropouts: Option<Dropouts>,
+    params: &mut Params,
+) {
+    control_row(ui, |ui| {
+        let help = "Keeps your microphone volume more consistent.";
+        ui.label(RichText::new("Auto level").size(STAGE_TITLE_SIZE).strong())
+            .on_hover_text(help);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(if !running {
-                    "— dBFS".into()
-                } else if db <= FLOOR_DB {
-                    "≤ −100 dBFS".into()
-                } else {
-                    format!("{:.0} dBFS", db.min(0.0))
-                })
-                .monospace()
-                .size(12.0)
-                .color(MUTED),
-            );
+            if let Some(next) = on_off(ui, "Auto level", params.auto_gain, help) {
+                params.auto_gain = next;
+            }
         });
     });
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 11.0), Sense::hover());
-    let segments = 40;
-    let width = rect.width() / segments as f32;
-    let ratio = if running { level_fraction(db) } else { 0.0 };
-    for i in 0..segments {
-        let x = rect.left() + width * i as f32;
-        let segment = Rect::from_min_size(pos2(x, rect.top()), vec2(width - 2.0, rect.height()));
-        let frac = (i + 1) as f32 / segments as f32;
-        let color = if ratio < frac {
-            GRID
-        } else if frac >= 0.9 {
-            WARNING
+    control_row(ui, |ui| {
+        let width = parameter_track_width(ui);
+        let target_range = MIN_GAIN_TARGET_DBFS..=MAX_GAIN_TARGET_DBFS;
+        let target = &mut params.gain_target_dbfs;
+        // Use the slider's input and keyboard handling with a custom meter and marker.
+        let track = ui
+            .scope(|ui| {
+                ui.spacing_mut().slider_width = width;
+                ui.set_opacity(0.0);
+                ui.add(
+                    egui::Slider::from_get_set(f64::from(FLOOR_DB)..=0.0, |value| {
+                        if let Some(value) = value {
+                            *target = (value.round() as i32)
+                                .clamp(MIN_GAIN_TARGET_DBFS, MAX_GAIN_TARGET_DBFS);
+                        }
+                        f64::from(*target)
+                    })
+                    .step_by(1.0)
+                    .smart_aim(false)
+                    .show_value(false)
+                    .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.0 }),
+                )
+            })
+            .inner;
+        let field = editable(ui, |ui| {
+            ui.add_sized(
+                vec2(PARAMETER_VALUE_WIDTH, CONTROL_ROW_HEIGHT),
+                egui::DragValue::new(target)
+                    .range(target_range)
+                    .suffix(" dBFS")
+                    .update_while_editing(false),
+            )
+            .on_hover_text("Target level for Auto level. Click to type a value.")
+        });
+        field.widget_info(|| {
+            let mut info = WidgetInfo::drag_value(ui.is_enabled(), f64::from(*target));
+            info.label = Some("Target level".to_owned());
+            info
+        });
+        track.widget_info(|| {
+            WidgetInfo::slider(ui.is_enabled(), f64::from(*target), "Target level")
+        });
+        let marker_color = if track.hovered() || track.has_focus() || field.has_focus() {
+            TEXT
+        } else if params.auto_gain {
+            IN
         } else {
-            OUT
+            MUTED
         };
-        ui.painter().rect_filled(segment, 2, color);
-    }
-    response.on_hover_ui(|ui| {
-        ui.label(format!(
-            "Level sent to the output. The display bottoms out at {FLOOR_DB:.0} dBFS."
-        ));
-        if let Some(stats) = dropouts
-            && (stats.underruns > 0 || stats.input_samples > 0 || stats.output_samples > 0)
-        {
-            ui.label(format!(
-                "Audio dropouts {}  ·  Dropped samples {}",
-                stats.underruns,
-                u64::from(stats.input_samples) + u64::from(stats.output_samples),
-            ));
-        }
+        let level = if running { level_fraction(db) } else { 0.0 };
+        let bar = Rect::from_center_size(
+            pos2(track.rect.center().x, field.rect.center().y),
+            vec2(track.rect.width(), 10.0),
+        );
+        paint_level_meter(ui, bar, level, *target, marker_color);
+        track.on_hover_ui(|ui| {
+            ui.label("Live output level. Drag the marker to adjust the Auto level target.");
+            if let Some(stats) = dropouts
+                && (stats.underruns > 0 || stats.input_samples > 0 || stats.output_samples > 0)
+            {
+                ui.label(format!(
+                    "Audio dropouts {}  ·  Dropped samples {}",
+                    stats.underruns,
+                    u64::from(stats.input_samples) + u64::from(stats.output_samples),
+                ));
+            }
+        });
     });
+}
 
-    let (ticks, _) = ui.allocate_exact_size(vec2(rect.width(), 12.0), Sense::hover());
+fn paint_level_meter(ui: &Ui, bar: Rect, level: f32, target: i32, marker_color: Color32) {
+    let painter = ui.painter();
+    painter.rect_filled(bar, 3, GRID);
+    if level > 0.0 {
+        let fill = Rect::from_min_max(
+            bar.min,
+            pos2(bar.left() + level * bar.width(), bar.bottom()),
+        );
+        painter.with_clip_rect(fill).rect_filled(bar, 3, OUT);
+        if level > 0.9 {
+            let warning =
+                Rect::from_min_max(pos2(bar.left() + 0.9 * bar.width(), bar.top()), fill.max);
+            painter.with_clip_rect(warning).rect_filled(bar, 3, WARNING);
+        }
+    }
+    let marker = bar.left() + level_fraction(target as f32) * bar.width();
+    painter.line_segment(
+        [
+            pos2(marker, bar.top() - 2.0),
+            pos2(marker, bar.bottom() + 2.0),
+        ],
+        Stroke::new(2.0, marker_color),
+    );
     for (db, label) in DBFS_TICKS {
         let fraction = level_fraction(db);
-        let x = ticks.left() + fraction * ticks.width();
+        let x = bar.left() + fraction * bar.width();
         let align = match fraction {
             0.0 => Align2::LEFT_CENTER,
             1.0 => Align2::RIGHT_CENTER,
             _ => Align2::CENTER_CENTER,
         };
-        ui.painter().text(
-            pos2(x, ticks.center().y),
+        painter.text(
+            pos2(x, bar.bottom() + 8.0),
             align,
             label,
             FontId::monospace(10.0),
@@ -1235,25 +1333,36 @@ fn slider(ui: &mut Ui, label: &str, control: egui::Slider<'_>) -> Response {
             ui.add(
                 control
                     .trailing_fill(true)
-                    .handle_shape(egui::style::HandleShape::Circle),
+                    .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.9 }),
             )
             .labelled_by(name.id)
         })
     })
 }
 
-fn on_off(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let (text, color) = if enabled { ("On", OUT) } else { ("Off", MUTED) };
-    let response = ui.add(
-        Button::selectable(enabled, RichText::new(text).color(color))
-            .frame_when_inactive(true)
-            .min_size(vec2(43.0, ui.spacing().interact_size.y))
-            .corner_radius(12),
-    );
-    response.widget_info(|| {
-        WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), enabled, label)
-    });
-    response
+fn on_off(ui: &mut Ui, label: &str, enabled: bool, help: &'static str) -> Option<bool> {
+    segmented_switch(
+        ui,
+        label,
+        enabled,
+        &[
+            SwitchOption {
+                value: false,
+                label: "Off",
+                fill: BORDER,
+                available: true,
+                help,
+            },
+            SwitchOption {
+                value: true,
+                label: "On",
+                fill: OUT,
+                available: true,
+                help,
+            },
+        ],
+        ON_OFF_SEGMENT_SIZE,
+    )
 }
 
 fn stage_header(ui: &mut Ui, title: &str, enabled: &mut bool) -> Response {
@@ -1261,12 +1370,17 @@ fn stage_header(ui: &mut Ui, title: &str, enabled: &mut bool) -> Response {
         vec2(ui.available_width(), STAGE_HEADER_HEIGHT),
         Layout::left_to_right(Align::Center),
         |ui| {
-            let label = ui.label(RichText::new(title).size(15.0).strong());
+            let label = ui.label(RichText::new(title).size(STAGE_TITLE_SIZE).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().interact_size.y = STAGE_HEADER_HEIGHT;
                 ui.spacing_mut().button_padding.y = 4.0;
-                if on_off(ui, title, *enabled).clicked() {
-                    *enabled = !*enabled;
+                if let Some(next) = on_off(
+                    ui,
+                    title,
+                    *enabled,
+                    "Enable or disable this processing stage.",
+                ) {
+                    *enabled = next;
                 }
             });
             label
@@ -1275,17 +1389,15 @@ fn stage_header(ui: &mut Ui, title: &str, enabled: &mut bool) -> Response {
     .inner
 }
 
-fn graph(ui: &mut Ui, history: &VecDeque<Levels>, stage: usize) {
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), STAGE_GRAPH_HEIGHT),
-        Sense::hover(),
-    );
+fn graph(ui: &mut Ui, history: &VecDeque<Levels>, stage: usize, height: f32) {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let plot = Rect::from_min_max(
         pos2(rect.left() + 31.0, rect.top() + 5.0),
         pos2(rect.right() - 4.0, rect.bottom() - 5.0),
     );
     let painter = ui.painter();
-    painter.rect_filled(rect, 6, BG);
+    painter.rect_filled(rect, SURFACE_RADIUS, BG);
     for (db, label) in DBFS_TICKS {
         let y = plot.bottom() - level_fraction(db) * plot.height();
         painter.line_segment(

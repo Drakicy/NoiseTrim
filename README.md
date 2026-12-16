@@ -1,8 +1,8 @@
 # <img src="assets/noisetrim.png" width="40" height="40" align="absmiddle" alt=""> NoiseTrim
 
-NoiseTrim is a real-time microphone noise reduction app for Windows and Linux. It reduces rumble and background noise and can mute quiet pauses. Audio processing runs locally, with the model included in the executable.
+NoiseTrim is a real-time microphone noise reduction app for Windows and Linux. It reduces rumble and background noise and offers optional echo cancellation and automatic level adjustment. Audio processing runs locally, with the model included in the executable.
 
-![NoiseTrim 1.1.6 on Linux processing a demo microphone feed with all three stages on](docs/images/noisetrim.png)
+![NoiseTrim on Linux showing live audio, the Auto level meter, and the processing controls](docs/images/noisetrim.png)
 
 ## Audio examples
 
@@ -62,7 +62,7 @@ If a selected audio device disconnects, NoiseTrim retries the same device in the
 | **Echo cancellation** | Reduces speaker audio that leaks into your mic. **Speaker device** defaults to the system playback device. |
 | **Rumble filter** | Reduces low-frequency rumble with an adjustable cutoff. |
 | **Noise reduction** | Reduces background noise at the selected strength. |
-| **Auto level** | Adjusts the cleaned mic toward the selected average level. |
+| **Auto level** | Adjusts the cleaned mic toward the target marked on its live output meter. |
 
 Switch each stage on or off independently. Echo cancellation and Auto level start off by default. The Echo cancellation and Noise reduction graphs and the output meter use a −100 to 0 dBFS scale.
 
