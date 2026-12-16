@@ -81,14 +81,14 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
 
 #[derive(Clone, Copy)]
 pub struct Levels {
-    /// Input/output RMS for echo cancellation, low-cut, and denoising, in dBFS.
-    pub stages: [[f32; 2]; 3],
+    /// Input/output RMS for echo cancellation and denoising, in dBFS.
+    pub stages: [[f32; 2]; 2],
 }
 
 impl Default for Levels {
     fn default() -> Self {
         Self {
-            stages: [[FLOOR_DB; 2]; 3],
+            stages: [[FLOOR_DB; 2]; 2],
         }
     }
 }
@@ -209,11 +209,7 @@ impl Pipeline {
 
         let levels = if measure {
             Levels {
-                stages: [
-                    [rms(raw), rms(raw)],
-                    [rms(raw), rms(&filtered)],
-                    [rms(&dry), rms(&denoised)],
-                ],
+                stages: [[rms(raw); 2], [rms(&dry), rms(&denoised)]],
             }
         } else {
             Levels::default()

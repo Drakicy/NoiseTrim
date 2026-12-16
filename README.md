@@ -64,7 +64,7 @@ If a selected audio device disconnects, NoiseTrim retries the same device in the
 | **Noise reduction** | Reduces background noise at the selected strength. |
 | **Auto gain** | Adjusts the cleaned mic toward the selected average level. |
 
-Switch each stage on or off independently. Echo cancellation and Auto gain start off by default. The graphs and output meter use a −100 to 0 dBFS scale.
+Switch each stage on or off independently. Echo cancellation and Auto gain start off by default. The Echo cancellation and Noise reduction graphs and the output meter use a −100 to 0 dBFS scale.
 
 ## Signal processing
 

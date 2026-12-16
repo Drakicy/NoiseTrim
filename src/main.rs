@@ -20,7 +20,7 @@ use gui::NoiseTrim;
 const APP_NAME: &str = "NoiseTrim";
 const APP_ID: &str = "noisetrim";
 const WINDOW_WIDTH: f32 = 784.0;
-const WINDOW_HEIGHT: f32 = 600.0;
+const WINDOW_HEIGHT: f32 = 560.0;
 
 fn main() -> eframe::Result<()> {
     if updates::handle_startup().map_err(|error| eframe::Error::AppCreation(error.into()))? {

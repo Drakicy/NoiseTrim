@@ -49,7 +49,7 @@ const DEVICE_LABEL_WIDTH: f32 = 100.0;
 const MODE_SWITCH_WIDTH: f32 = 152.0;
 const CONTROL_HEADER_HEIGHT: f32 = 46.0;
 const STAGE_HEADER_HEIGHT: f32 = 28.0;
-const STAGE_GRAPH_HEIGHT: f32 = 75.0;
+const STAGE_GRAPH_HEIGHT: f32 = 95.0;
 const HISTORY: usize = 120;
 const DBFS_TICKS: [(f32, &str); 6] = [
     (FLOOR_DB, "−100"),
@@ -736,25 +736,20 @@ impl NoiseTrim {
             |ui| stage_header(ui, "Echo cancellation", &mut params.echo_cancel),
             |_| {},
         );
+        card().show(ui, |ui| {
+            stage_header(ui, "Low-cut filter", &mut params.high_pass);
+            slider(
+                ui,
+                "Cutoff",
+                egui::Slider::new(&mut params.cutoff, 40.0..=200.0)
+                    .fixed_decimals(0)
+                    .suffix(" Hz"),
+            );
+        });
         stage(
             ui,
             &self.history,
             1,
-            |ui| stage_header(ui, "Low-cut filter", &mut params.high_pass),
-            |ui| {
-                slider(
-                    ui,
-                    "Cutoff",
-                    egui::Slider::new(&mut params.cutoff, 40.0..=200.0)
-                        .fixed_decimals(0)
-                        .suffix(" Hz"),
-                );
-            },
-        );
-        stage(
-            ui,
-            &self.history,
-            2,
             |ui| stage_header(ui, "Noise reduction", &mut params.denoise),
             |ui| {
                 slider(
@@ -809,12 +804,9 @@ impl NoiseTrim {
                 .max(ui.spacing().interact_size.y);
             let warning_height = if self.startup_error.is_some() { 18.0 } else { 0.0 };
             let footer_gap = 16.0;
-            let content_height = 22.0 + 4.0 * button_height
-                + 6.0 * ui.spacing().item_spacing.y + warning_height + footer_gap;
-            let row_gap = ((ui.available_height() - content_height) / 3.0).max(0.0);
-            ui.label(RichText::new("App settings").size(15.0).strong());
-
-            ui.add_space(row_gap);
+            let content_height = 2.0 * CONTROL_ROW_HEIGHT + 2.0 * button_height
+                + 5.0 * ui.spacing().item_spacing.y + warning_height + footer_gap;
+            let row_gap = ((ui.available_height() - content_height) / 2.0).max(0.0);
             control_row(ui, |ui| {
                 let label = "Start with the system";
                 ui.label(label);
