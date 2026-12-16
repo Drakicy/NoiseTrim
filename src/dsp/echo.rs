@@ -1,8 +1,10 @@
 use anyhow::{Result, anyhow};
-use sonora::config::EchoCanceller;
+use sonora::config::{EchoCanceller, EchoCanceller3Config};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 use super::{Frame, HOP, RATE};
+
+const COMFORT_NOISE_FLOOR_DBFS: f32 = -100.0;
 
 pub(crate) struct EchoCancellation {
     engine: AudioProcessing,
@@ -19,8 +21,16 @@ impl EchoCancellation {
             }),
             ..Default::default()
         };
+        // Sonora accepts one custom preset, so start with its defaults for the render format.
+        let mut aec_config = if channels > 1 {
+            EchoCanceller3Config::create_default_multichannel_config()
+        } else {
+            EchoCanceller3Config::default()
+        };
+        aec_config.comfort_noise.noise_floor_dbfs = COMFORT_NOISE_FLOOR_DBFS;
         let engine = AudioProcessing::builder()
             .config(config)
+            .echo_canceller3_config(aec_config)
             .capture_config(StreamConfig::new(RATE as u32, 1))
             .render_config(StreamConfig::new(RATE as u32, channels))
             .build();
