@@ -6,7 +6,7 @@ NoiseTrim is a real-time microphone noise reduction app for Windows and Linux. I
 
 ## Audio examples
 
-These recordings come from NoiseTrim's paired speech tests. The processed clips shown here were generated with NoiseTrim 1.1.6 using its defaults. The processing delay is trimmed so each pair has the same duration.
+These recordings come from NoiseTrim's paired speech tests. The processed clips shown here were generated with NoiseTrim 1.2.0 using its defaults. The processing delay is trimmed so each pair has the same duration.
 
 | Background | Dataset SNR | Comparison | Original WAV | Processed WAV |
 | --- | ---: | --- | --- | --- |
@@ -25,27 +25,27 @@ bash scripts/export-audio-videos.sh
 
 ## Linux benchmark
 
-NoiseTrim 1.1.5 ran in the tray on an AMD EPYC 9V74 VM with Debian 13 and PipeWire 1.4.2. The test replayed excerpts from the ten noisy speech fixtures in that release twice per setting at 48 kHz mono with a 10 ms PipeWire quantum. The low-cut filter and noise reduction were on for both settings. [Tested release](https://github.com/Drakicy/NoiseTrim/releases/tag/v1.1.5)
+NoiseTrim 1.2.0 ran in the tray on an AMD EPYC 9V74 VM with Debian 13 and PipeWire 1.4.2. The benchmark replayed excerpts from the 10 noisy speech fixtures twice per configuration through a 48 kHz mono capture path with a 10 ms PipeWire quantum. A delayed copy of simulated speaker playback was mixed into the input in both configurations.
 
-| Voice isolation | Median latency | Observed latency range | Average CPU usage |
+| Processing | Median latency | Observed latency range | Average CPU usage |
 | --- | ---: | ---: | ---: |
-| Off | 62.9 ms | 61.9–63.9 ms | 7.7% |
-| On (default) | 91.3 ms | 78.6–98.6 ms | 9.0% |
+| Defaults (Rumble filter and Noise reduction) | 68.8 ms | 58.8–68.9 ms | 8.2% |
+| Defaults with Echo cancellation and Auto level | 84.1 ms | 83.8–94.1 ms | 12.5% |
 
-Latency was measured by matching speech from the virtual input to the NoiseTrim virtual microphone output. The range covers 20 matched clips per setting. CPU usage is for the NoiseTrim process, where 100% is one logical CPU. Results vary with hardware, audio devices, and buffer settings.
+Latency is the measured time from the test input to the NoiseTrim virtual microphone, using 20 matched speech excerpts per configuration. CPU usage is for the NoiseTrim process, where 100% is one logical CPU. Results vary with hardware, audio devices, and buffer settings.
 
 ## Install
 
 Get the Windows executable or Linux archive from [NoiseTrim Releases](https://github.com/Drakicy/NoiseTrim/releases).
 
-- **Windows x64** · Run the portable `.exe`.
-- **Linux x86-64** · Extract the archive and run `bin/noisetrim` from the extracted folder.
+- **Windows x64** · Run the portable `.exe` on Windows 10 build 19041 or newer.
+- **Linux x86-64** · Extract the archive and run `bin/noisetrim` from the extracted folder. The package targets glibc 2.39 or newer.
 
 ## Set up your microphone
 
-1. Choose your physical microphone under **Input device**.
-2. Switch to **Test** to hear the cleaned signal through your default speakers or headphones.
-3. Choose an **Output device** and switch to **On**.
+1. With NoiseTrim **Off**, choose your physical microphone under **Input device**.
+2. Switch to **Test** to hear the cleaned signal through your default speakers or headphones, then switch back to **Off** to change routing.
+3. Choose an **Output device** and switch to **On**. Select the corresponding recording device in the app you want to use.
 
 On Linux, choose **NoiseTrim Microphone** as the output in NoiseTrim and as the input in the app you want to use. On Windows, choose a virtual audio cable's playback device as the output in NoiseTrim and select its paired recording device as the input in the other app.
 
@@ -64,7 +64,7 @@ If a selected audio device disconnects, NoiseTrim retries the same device in the
 | **Noise reduction** | Reduces background noise at the selected strength. |
 | **Auto level** | Adjusts the cleaned mic toward the target marked on its live output meter. |
 
-Switch each stage on or off independently. Echo cancellation and Auto level start off by default. The Echo cancellation and Noise reduction graphs and the output meter use a −100 to 0 dBFS scale.
+Switch each stage on or off independently. Echo cancellation and Auto level start **Off** in a fresh profile. With NoiseTrim off, choose the speakers you use for calls under **Speaker device**. Drag the marker on the **Auto level** meter or type a dBFS value to set its target. The output meter and processing graphs show levels from −100 to 0 dBFS.
 
 ## Signal processing
 
@@ -87,7 +87,7 @@ flowchart TD
 1. **Echo cancellation** uses Sonora's Rust port of WebRTC AEC3. It estimates speaker leakage from the playback reference and suppresses the echo left after adaptive subtraction. NoiseTrim reads the selected speaker mix through WASAPI loopback on Windows and a PulseAudio-compatible sink monitor on Linux. It bypasses this stage in **Test** mode or when the reference is unavailable or points to NoiseTrim's own output. The reference stream follows capture and closes when the last listener stops. [Sonora](https://github.com/dignifiedquire/sonora)
 2. **Rumble filter** applies a second-order Butterworth high-pass filter with a 12 dB/octave roll-off. The default cutoff is 80 Hz and can be set from 40 to 200 Hz.
 3. **Noise reduction** uses DPDFNet-2 at 48 kHz. A peak-limited boost brings quiet input toward −30 dBFS RMS, and NoiseTrim reverses that boost after the denoiser's delay. **Strength** sets the attenuation limit. At 0 dB, the signal bypasses enhancement. At the 100 dB default, the model runs at full strength. Intermediate values mix in a delay-aligned copy of the input. [DPDFNet on GitHub](https://github.com/ceva-ip/DPDFNet)
-4. **Auto level** tracks the RMS of the cleaned signal and adjusts it toward **−20 dBFS** by default. Its target ranges from −30 to −14 dBFS. Gain rises gradually, comes down faster, and stops adapting to signals below −65 dBFS. After a quiet pause it returns toward unity. Peak protection caps the stage's output at −1 dBFS.
+4. **Auto level** tracks the RMS of the cleaned signal and adjusts it toward **−20 dBFS** by default. Its target ranges from −30 to −14 dBFS. Gain rises gradually and comes down faster. The level estimate pauses below −65 dBFS, and gain returns toward unity after 400 ms of quiet. Peak protection caps the stage's output at −1 dBFS.
 
 The DPDFNet-2 path has 50 ms of processing delay. Active echo cancellation adds about 9 ms of algorithmic delay. Auto level runs on the existing block and adds no lookahead. Audio devices and playback buffering can add latency.
 
