@@ -1,3 +1,6 @@
+#[cfg(target_os = "windows")]
+use std::collections::BTreeSet;
+
 use std::{
     collections::{BTreeMap, VecDeque},
     time::Duration,
@@ -10,7 +13,7 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 
 use noisetrim::{
-    audio::{Devices, Dropouts, Endpoint, Route, Session, State},
+    audio::{Devices, Dropouts, Endpoint, Listener, Route, Session, State},
     dsp::{
         FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_GAIN_DB, MAX_GATE_THRESHOLD_DBFS, MIN_GAIN_DB,
         MIN_GATE_THRESHOLD_DBFS, Params,
@@ -67,9 +70,38 @@ struct Preferences {
     input: Option<String>,
     route: Option<Route>,
     listeners: BTreeMap<String, String>,
+    #[cfg(target_os = "windows")]
+    continuous_outputs: BTreeSet<String>,
     params: Params,
     power_on: bool,
     automatic_update_checks: bool,
+}
+
+impl Preferences {
+    fn listener_for_output(&self, output: &str) -> Listener {
+        if let Some(recording) = self.listeners.get(output) {
+            return Listener::Device(recording.clone());
+        }
+        #[cfg(target_os = "windows")]
+        if self.continuous_outputs.contains(output) {
+            return Listener::Continuous;
+        }
+        Listener::default()
+    }
+
+    fn set_listener_for_output(&mut self, output: &str, listener: Listener) {
+        #[cfg(target_os = "windows")]
+        if listener == Listener::Continuous {
+            self.continuous_outputs.insert(output.to_owned());
+        } else {
+            self.continuous_outputs.remove(output);
+        }
+        if let Listener::Device(id) = listener {
+            self.listeners.insert(output.to_owned(), id);
+        } else {
+            self.listeners.remove(output);
+        }
+    }
 }
 
 impl Default for Preferences {
@@ -78,6 +110,8 @@ impl Default for Preferences {
             input: None,
             route: Route::default_route(),
             listeners: BTreeMap::new(),
+            #[cfg(target_os = "windows")]
+            continuous_outputs: BTreeSet::new(),
             params: Params::default(),
             power_on: false,
             automatic_update_checks: true,
@@ -267,13 +301,13 @@ impl NoiseTrim {
         let wake = move || ctx.request_repaint();
         let params = self.preferences.params;
         let result = match (self.mode, &self.preferences.route) {
-            (Mode::On, Some(route)) => Session::start_with_listener(
-                input.clone(),
-                route.clone(),
-                self.listener_id().map(str::to_owned),
-                params,
-                wake,
-            ),
+            (Mode::On, Some(route)) => {
+                let listener = match route {
+                    Route::Hardware(output) => self.preferences.listener_for_output(output),
+                    Route::VirtualMic => Listener::Continuous,
+                };
+                Session::start_with_listener(input.clone(), route.clone(), listener, params, wake)
+            }
             (Mode::Test, _) => Session::start_listening(input.clone(), params, wake),
             _ => return,
         };
@@ -619,6 +653,8 @@ impl NoiseTrim {
         let automatic = preferences.route == Some(Route::VirtualMic);
         let help = if automatic {
             "NoiseTrim opens the microphone when another app records from it."
+        } else if cfg!(target_os = "windows") {
+            "Automatic finds a paired recording device when the driver exposes a single pair. Choose a device to override it, or Continuous to keep processing while On."
         } else {
             "Choose the recording device your other app uses, or None to process continuously while On."
         };
@@ -642,16 +678,27 @@ impl NoiseTrim {
             Some(Route::Hardware(id)) => Some(id),
             _ => None,
         };
-        let current = output.and_then(|id| preferences.listeners.get(id));
-        let mut selected = current.cloned();
-        let text = match current {
-            Some(id) if Some(id) == preferences.input.as_ref() => "Choose another listener",
-            Some(id) => devices
+        let current = output.map_or(Listener::Continuous, |id| {
+            preferences.listener_for_output(id)
+        });
+        let continuous = if cfg!(target_os = "windows") {
+            "Continuous"
+        } else {
+            "None"
+        };
+        let text = match &current {
+            Listener::Device(id) if Some(id) == preferences.input.as_ref() => {
+                "Choose another listener"
+            }
+            Listener::Device(id) => devices
                 .iter()
                 .find(|endpoint| endpoint.id == *id)
                 .map_or("Unavailable listener", |endpoint| endpoint.name.as_str()),
-            None => "None",
+            #[cfg(target_os = "windows")]
+            Listener::Automatic => "Automatic",
+            Listener::Continuous => continuous,
         };
+        let mut selected = current.clone();
         ui.add_enabled_ui(preferences.route.is_some(), |ui| {
             editable(ui, |ui| {
                 egui::ComboBox::from_id_salt("listener-device")
@@ -659,12 +706,14 @@ impl NoiseTrim {
                     .truncate()
                     .width(width)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut selected, None, "None");
+                        #[cfg(target_os = "windows")]
+                        ui.selectable_value(&mut selected, Listener::Automatic, "Automatic");
+                        ui.selectable_value(&mut selected, Listener::Continuous, continuous);
                         for endpoint in devices {
                             if preferences.input.as_ref() != Some(&endpoint.id) {
                                 ui.selectable_value(
                                     &mut selected,
-                                    Some(endpoint.id.clone()),
+                                    Listener::Device(endpoint.id.clone()),
                                     &endpoint.name,
                                 );
                             }
@@ -676,13 +725,10 @@ impl NoiseTrim {
             });
         });
         if let Some(output) = output
-            && selected.as_ref() != current
+            && selected != current
         {
-            if let Some(listener) = selected {
-                preferences.listeners.insert(output.clone(), listener);
-            } else {
-                preferences.listeners.remove(output);
-            }
+            let output = output.clone();
+            preferences.set_listener_for_output(&output, selected);
         }
         ui.end_row();
     }
@@ -1363,15 +1409,19 @@ mod tests {
                 Some("recorder")
             );
 
+            assert!(old.listener_for_output("new-cable") == Listener::default());
             old.params.input_gain_db = -3;
             old.params.output_gain_db = 150;
             old.params.gate_threshold_dbfs = -90;
+            old.set_listener_for_output("always-on", Listener::Continuous);
             eframe::set_value(&mut storage, SETTINGS_KEY, &old);
             assert!(!storage.0.as_ref().unwrap().contains("noise_mode"));
             let current: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
             assert_eq!(current.params.input_gain_db, -3);
             assert_eq!(current.params.attenuation, 19);
             assert_eq!(current.params.gate_threshold_dbfs, -90);
+            assert!(current.listener_for_output("always-on") == Listener::Continuous);
+            assert!(current.listener_for_output("new-cable") == Listener::default());
             assert_eq!(
                 current.listeners.get("playback").map(String::as_str),
                 Some("recorder")

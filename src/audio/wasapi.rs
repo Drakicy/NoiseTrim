@@ -31,6 +31,7 @@ use windows_core::{
 
 use super::ListenerSignal;
 
+mod pairing;
 mod stream;
 pub(super) use stream::{AudioPriority, Direction, LowLatencyStream};
 
@@ -144,6 +145,27 @@ impl CaptureWatch {
             "Choose a Windows recording endpoint"
         );
         Self::new(&id, ComApartment::new()?, signal)
+    }
+
+    pub(super) fn for_output(
+        output: &str,
+        input: &str,
+        signal: &Arc<ListenerSignal>,
+    ) -> Result<Option<Self>> {
+        let output: DeviceId = output.parse()?;
+        let input: DeviceId = input.parse()?;
+        if output.host() != HostId::Wasapi {
+            return Ok(None);
+        }
+        let apartment = ComApartment::new()?;
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+        let Some(id) = pairing::find_recording_endpoint(&enumerator, output.id(), input.id())?
+        else {
+            return Ok(None);
+        };
+        let id = DeviceId::new(HostId::Wasapi, id);
+        Self::new(&id, apartment, signal).map(Some)
     }
 
     fn new(

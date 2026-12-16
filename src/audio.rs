@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "windows", test))]
+mod listener_pair;
 #[cfg(native_pipewire)]
 mod pipewire;
 mod playback_queue;
@@ -342,6 +344,16 @@ pub struct Session {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum Listener {
+    #[cfg(target_os = "windows")]
+    #[default]
+    Automatic,
+    #[cfg_attr(not(target_os = "windows"), default)]
+    Continuous,
+    Device(String),
+}
+
 impl Session {
     pub fn start(
         input: String,
@@ -349,17 +361,17 @@ impl Session {
         params: Params,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        Self::start_with_listener(input, route, None, params, wake_ui)
+        Self::start_with_listener(input, route, Listener::default(), params, wake_ui)
     }
 
     pub fn start_with_listener(
         input: String,
         route: Route,
-        listener: Option<String>,
+        listener: Listener,
         params: Params,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        if let Some(listener) = &listener {
+        if let Listener::Device(listener) = &listener {
             ensure!(
                 *listener != input,
                 "Choose a listener device different from the microphone"
@@ -377,13 +389,13 @@ impl Session {
         params: Params,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        Self::launch(input, None, None, params, wake_ui)
+        Self::launch(input, None, Listener::Continuous, params, wake_ui)
     }
 
     fn launch(
         input: String,
         route: Option<Route>,
-        listener: Option<String>,
+        listener: Listener,
         params: Params,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
@@ -405,7 +417,7 @@ impl Session {
             .name("noisetrim-audio".into())
             .spawn(move || {
                 let mut worker = worker;
-                if let Err(error) = worker.run(&input, route, listener.as_deref()) {
+                if let Err(error) = worker.run(&input, route, &listener) {
                     worker.report(Message::Failure(format!("{error:#}")));
                 } else {
                     (worker.wake_ui)();
@@ -563,7 +575,7 @@ impl Worker {
         Ok(())
     }
 
-    fn run(&mut self, input: &str, route: Option<Route>, listener: Option<&str>) -> Result<()> {
+    fn run(&mut self, input: &str, route: Option<Route>, listener: &Listener) -> Result<()> {
         // Keep a clean initial state for each period of capture.
         let template = Pipeline::new(self.controls.load())?;
         let listener_signal = ListenerSignal::new();
@@ -823,17 +835,27 @@ impl Routing {
     fn open(
         input: &str,
         route: Option<&Route>,
-        listener: Option<&str>,
+        listener: &Listener,
         signal: &Arc<ListenerSignal>,
     ) -> Result<Self> {
         let _ = (input, listener, signal);
         match route {
             Some(Route::Hardware(id)) => {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
-                if let Some(listener) = listener {
+                if let Listener::Device(listener) = listener {
                     let watch = CaptureWatch::for_input(listener, signal)
                         .context("Open listener device")?;
                     return Ok(Self::WatchedOutput(id.clone(), watch));
+                }
+                #[cfg(target_os = "windows")]
+                if *listener == Listener::Automatic {
+                    match CaptureWatch::for_output(id, input, signal) {
+                        Ok(Some(watch)) => return Ok(Self::WatchedOutput(id.clone(), watch)),
+                        Ok(None) => {}
+                        Err(error) => {
+                            eprintln!("Detect the recording endpoint for this output: {error:#}")
+                        }
+                    }
                 }
                 Ok(Self::Hardware(id.clone()))
             }
