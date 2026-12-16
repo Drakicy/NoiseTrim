@@ -1182,15 +1182,14 @@ impl Active {
             if self.fill == HOP {
                 self.hop_count = (self.hop_count + 1) % 5;
                 let measure = self.hop_count == 0 && meters.enabled.load(Relaxed);
-                let canceled = echo.process(&self.frame);
-                let source = canceled.as_ref().unwrap_or(&self.frame);
-                let (audio, mut levels) = self.pipeline.process_frame(source, params, measure)?;
+                let (audio, levels) =
+                    self.pipeline
+                        .process_frame(&self.frame, params, measure, |filtered| {
+                            echo.process(filtered)
+                        })?;
                 self.fill = 0;
                 send(&audio)?;
                 if measure {
-                    if canceled.is_some() {
-                        levels.stages[0][0] = crate::dsp::rms(&self.frame);
-                    }
                     let _ = telemetry.push(levels);
                 }
             }

@@ -161,7 +161,7 @@ impl Pipeline {
     }
 
     pub fn process(&mut self, raw: &Frame, params: Params) -> Result<(Frame, Levels)> {
-        self.process_frame(raw, params, true)
+        self.process_frame(raw, params, true, |_| None)
     }
 
     pub(crate) fn process_frame(
@@ -169,6 +169,7 @@ impl Pipeline {
         raw: &Frame,
         params: Params,
         measure: bool,
+        cancel_echo: impl FnOnce(&Frame) -> Option<Frame>,
     ) -> Result<(Frame, Levels)> {
         let params = params.sanitized();
         let mut filtered = *raw;
@@ -181,14 +182,16 @@ impl Pipeline {
             f32::from(params.high_pass),
         );
 
-        let dry = self.dry_delay.push(filtered);
+        let canceled = cancel_echo(&filtered);
+        let cleaned = canceled.as_ref().unwrap_or(&filtered);
+        let dry = self.dry_delay.push(*cleaned);
         let mut denoised = dry;
         let denoise = params.denoise && params.attenuation > 0;
         if denoise || self.denoiser_mix > 0.0 {
             if self.denoiser_warmup == DENOISER_RESTART_HOPS {
                 self.denoiser.reset();
             }
-            self.denoiser.process(&filtered, &mut denoised)?;
+            self.denoiser.process(cleaned, &mut denoised)?;
             let target = if !denoise || self.denoiser_warmup != 0 {
                 0.0
             } else if params.attenuation == FULL_ATTENUATION_DB {
@@ -208,8 +211,10 @@ impl Pipeline {
             .map(|sample| sample.clamp(-1.0, 1.0));
 
         let levels = if measure {
+            let echo_input_db = rms(&filtered);
+            let echo_output_db = canceled.as_ref().map_or(echo_input_db, |frame| rms(frame));
             Levels {
-                stages: [[rms(raw); 2], [rms(&dry), rms(&denoised)]],
+                stages: [[echo_input_db, echo_output_db], [rms(&dry), rms(&denoised)]],
             }
         } else {
             Levels::default()
@@ -247,5 +252,45 @@ fn blend(dry: &Frame, wet: &mut Frame, mix: &mut f32, target: f32) {
         for (&x, y) in dry.iter().zip(wet) {
             *y = x + (*y - x) * target;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_canceller_receives_high_pass_filtered_capture() {
+        let params = Params {
+            echo_cancel: true,
+            denoise: false,
+            ..Params::default()
+        };
+        let mut pipeline = Pipeline::new(params).unwrap();
+        let raw: Frame = std::array::from_fn(|i| {
+            0.2 + 0.01 * (std::f32::consts::TAU * 1_000.0 * i as f32 / RATE as f32).sin()
+        });
+        for _ in 0..20 {
+            pipeline.process(&raw, params).unwrap();
+        }
+
+        let mut expected = [0.0; HOP];
+        let mut echo_input_db = 0.0;
+        let (_, levels) = pipeline
+            .process_frame(&raw, params, true, |filtered| {
+                echo_input_db = rms(filtered);
+                expected = filtered.map(|sample| sample * 0.5);
+                Some(expected)
+            })
+            .unwrap();
+        assert!(echo_input_db < rms(&raw) - 20.0);
+        assert_eq!(levels.stages[0], [echo_input_db, rms(&expected)]);
+
+        let (output, levels) = (0..DELAY_SAMPLES / HOP)
+            .map(|_| pipeline.process(&raw, params).unwrap())
+            .last()
+            .unwrap();
+        assert_eq!(output, expected);
+        assert_eq!(levels.stages[1], [rms(&expected); 2]);
     }
 }

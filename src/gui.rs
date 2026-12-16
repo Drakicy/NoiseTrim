@@ -803,6 +803,19 @@ impl NoiseTrim {
     fn stages(&mut self, ui: &mut Ui, section_gap: f32) {
         // Share the height of the two card gaps between the graphs.
         let graph_height = STAGE_GRAPH_HEIGHT - section_gap;
+        let params = &mut self.preferences.params;
+        card().show(ui, |ui| {
+            stage_header(ui, "Rumble filter", &mut params.high_pass)
+                .on_hover_text("Reduces low-frequency rumble picked up by the microphone.");
+            slider(
+                ui,
+                "Cutoff",
+                egui::Slider::new(&mut params.cutoff, 40.0..=200.0)
+                    .fixed_decimals(0)
+                    .suffix(" Hz"),
+            );
+        });
+        ui.add_space(section_gap);
         card().show(ui, |ui| {
             if self.mode == Mode::Test {
                 let mut echo_active = false;
@@ -823,18 +836,6 @@ impl NoiseTrim {
         });
         ui.add_space(section_gap);
         let params = &mut self.preferences.params;
-        card().show(ui, |ui| {
-            stage_header(ui, "Rumble filter", &mut params.high_pass)
-                .on_hover_text("Reduces low-frequency rumble picked up by the microphone.");
-            slider(
-                ui,
-                "Cutoff",
-                egui::Slider::new(&mut params.cutoff, 40.0..=200.0)
-                    .fixed_decimals(0)
-                    .suffix(" Hz"),
-            );
-        });
-        ui.add_space(section_gap);
         card().show(ui, |ui| {
             stage_header(ui, "Noise reduction", &mut params.denoise);
             graph(ui, &self.history, 1, graph_height);
