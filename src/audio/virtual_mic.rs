@@ -235,6 +235,16 @@ impl Drop for ListenerEvents {
     }
 }
 
+/// Resolve the monitor for the selected speaker sink, using audio-server metadata.
+pub(super) fn monitor_source(sink: &DeviceId) -> Result<DeviceId> {
+    let mut control = Control::connect()?;
+    let name = control
+        .sink(&CString::new(sink.id())?)?
+        .monitor_source_name
+        .context("The speaker has no monitor source")?;
+    Ok(DeviceId::new(HostId::PulseAudio, name.into_string()?))
+}
+
 /// PulseAudio can move or stop an active stream without a CPAL error callback.
 pub(super) struct StreamDevices {
     control: Control,
@@ -524,7 +534,7 @@ mod tests {
         let sink_name = "noisetrim_recovery_test";
         let sink_args = format!("sink_name={sink_name} rate=48000 channels=1 channel_map=mono");
         let params = Params {
-            gate: false,
+            auto_gain: false,
             ..Params::default()
         };
         let mut session = Session::start(
@@ -705,39 +715,39 @@ mod tests {
             "Virtual mic persisted after stop"
         );
 
-        let without_gate = Params {
-            gate: false,
+        let without_gain = Params {
+            auto_gain: false,
             ..params
         };
-        let mut session = Session::start_listening(input, without_gate, || {})?;
+        let mut session = Session::start_listening(input, without_gain, || {})?;
         wait_for(|| {
-            session.update(without_gate);
+            session.update(without_gain);
             ensure!(session.state != State::Failed, "{:?}", session.error);
             Ok(session.state == State::Running
                 && capture_count()? == 1
                 && playback_count()? == 1
                 && session.output_db() > -48.0)
         })
-        .context("Start local playback with the Silence gate off")?;
+        .context("Start local playback with Auto gain off")?;
         while let Ok(levels) = session.levels.pop() {
             ensure!(
-                levels.stages[2][0] == levels.stages[2][1],
-                "The disabled Silence gate changed the signal"
+                levels.stages[3][0] == levels.stages[3][1],
+                "Disabled Auto gain changed the signal"
             );
         }
-        let with_gate = Params {
-            gate: true,
+        let with_gain = Params {
+            auto_gain: true,
             ..params
         };
         wait_for(|| {
-            session.update(with_gate);
+            session.update(with_gain);
             ensure!(session.state != State::Failed, "{:?}", session.error);
             Ok(session.state == State::Running
                 && capture_count()? == 1
                 && playback_count()? == 1
                 && session.levels.pop().is_ok())
         })
-        .context("Enable the Silence gate while local playback is running")?;
+        .context("Enable Auto gain while local playback is running")?;
         let sources: Vec<SourceInfo> = server.list(Command::GetSourceInfoList)?;
         ensure!(
             sources
@@ -756,7 +766,7 @@ mod tests {
         ensure!(capture_count()? == 1 && playback_count()? == 1);
         session.stop();
         wait_for(|| {
-            session.update(with_gate);
+            session.update(with_gain);
             Ok(session.is_finished() && capture_count()? == 0 && playback_count()? == 0)
         })?;
         Ok(())

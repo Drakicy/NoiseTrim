@@ -15,6 +15,7 @@ realfft = "3.5"
 tract-onnx = "=0.21.4"
 
 serde = { version = "1", features = ["derive"] }
+sonora = "=0.3.0"
 semver = "1"
 ring = "0.17"
 tempfile = "3"

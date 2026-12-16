@@ -1,51 +1,47 @@
+mod auto_gain;
 pub mod butterworth;
 mod dpdfnet;
-mod silence_gate;
+pub(crate) mod echo;
 
 use anyhow::Result;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use self::{butterworth::HighPass, silence_gate::SilenceGate};
+use self::{auto_gain::AutoGain, butterworth::HighPass};
 
 pub const RATE: usize = 48_000;
 pub const HOP: usize = 480;
 pub const DELAY_SAMPLES: usize = dpdfnet::DELAY_HOPS * HOP;
 pub const FLOOR_DB: f32 = -100.0;
 pub const FULL_ATTENUATION_DB: i32 = 100;
-pub const MIN_GAIN_DB: i32 = -24;
-pub const MAX_GAIN_DB: i32 = 24;
-pub const DEFAULT_GATE_THRESHOLD_DBFS: i32 = -85;
-pub const MIN_GATE_THRESHOLD_DBFS: i32 = -100;
-pub const MAX_GATE_THRESHOLD_DBFS: i32 = -30;
+pub const DEFAULT_GAIN_TARGET_DBFS: i32 = -20;
+pub const MIN_GAIN_TARGET_DBFS: i32 = -30;
+pub const MAX_GAIN_TARGET_DBFS: i32 = -14;
 const DENOISER_RESTART_HOPS: usize = 12;
 pub type Frame = [f32; HOP];
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Params {
-    pub input_gain_db: i32,
+    pub echo_cancel: bool,
     pub high_pass: bool,
     pub cutoff: f32,
     pub denoise: bool,
     #[serde(deserialize_with = "deserialize_decibels::<_, FULL_ATTENUATION_DB>")]
     pub attenuation: i32,
-    pub gate: bool,
-    pub gate_threshold_dbfs: i32,
-    #[serde(deserialize_with = "deserialize_decibels::<_, 0>")]
-    pub output_gain_db: i32,
+    pub auto_gain: bool,
+    pub gain_target_dbfs: i32,
 }
 
 impl Default for Params {
     fn default() -> Self {
         Self {
-            input_gain_db: 0,
+            echo_cancel: false,
             high_pass: true,
             cutoff: 80.0,
             denoise: true,
             attenuation: FULL_ATTENUATION_DB,
-            gate: false,
-            gate_threshold_dbfs: DEFAULT_GATE_THRESHOLD_DBFS,
-            output_gain_db: 0,
+            auto_gain: false,
+            gain_target_dbfs: DEFAULT_GAIN_TARGET_DBFS,
         }
     }
 }
@@ -53,13 +49,11 @@ impl Default for Params {
 impl Params {
     pub fn sanitized(mut self) -> Self {
         let defaults = Self::default();
-        self.input_gain_db = self.input_gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
         self.cutoff = finite_or(self.cutoff, defaults.cutoff).clamp(40.0, 200.0);
         self.attenuation = self.attenuation.clamp(0, FULL_ATTENUATION_DB);
-        self.gate_threshold_dbfs = self
-            .gate_threshold_dbfs
-            .clamp(MIN_GATE_THRESHOLD_DBFS, MAX_GATE_THRESHOLD_DBFS);
-        self.output_gain_db = self.output_gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        self.gain_target_dbfs = self
+            .gain_target_dbfs
+            .clamp(MIN_GAIN_TARGET_DBFS, MAX_GAIN_TARGET_DBFS);
         self
     }
 }
@@ -88,13 +82,13 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
 #[derive(Clone, Copy)]
 pub struct Levels {
     /// Input/output RMS for each stage, in dBFS.
-    pub stages: [[f32; 2]; 3],
+    pub stages: [[f32; 2]; 4],
 }
 
 impl Default for Levels {
     fn default() -> Self {
         Self {
-            stages: [[FLOOR_DB; 2]; 3],
+            stages: [[FLOOR_DB; 2]; 4],
         }
     }
 }
@@ -137,51 +131,14 @@ impl Delay {
 }
 
 #[derive(Clone)]
-struct Gain {
-    db: i32,
-    linear: f32,
-}
-
-impl Gain {
-    fn new(db: i32) -> Self {
-        Self {
-            db,
-            linear: db_to_gain(db),
-        }
-    }
-
-    fn apply(&mut self, frame: &mut Frame, db: i32) {
-        if self.db != db {
-            // Ramp gain changes over one 10 ms block.
-            let target = db_to_gain(db);
-            let start = f64::from(self.linear);
-            let end = f64::from(target);
-            for (index, sample) in frame.iter_mut().enumerate() {
-                let progress = (index + 1) as f64 / HOP as f64;
-                let gain = (start * (1.0 - progress) + end * progress) as f32;
-                *sample = (*sample * gain).clamp(-1.0, 1.0);
-            }
-            self.linear = target;
-            self.db = db;
-        } else if self.linear != 1.0 {
-            for sample in frame {
-                *sample = (*sample * self.linear).clamp(-1.0, 1.0);
-            }
-        }
-    }
-}
-
-#[derive(Clone)]
 pub struct Pipeline {
-    input_gain: Gain,
     high_pass: HighPass,
     high_pass_mix: f32,
     dry_delay: Delay,
     denoiser: Box<dpdfnet::Denoiser>,
     denoiser_mix: f32,
     denoiser_warmup: usize,
-    gate: SilenceGate,
-    output_gain: Gain,
+    auto_gain: AutoGain,
 }
 
 impl Pipeline {
@@ -189,22 +146,14 @@ impl Pipeline {
     pub fn new(params: Params) -> Result<Self> {
         let params = params.sanitized();
         Ok(Self {
-            input_gain: Gain::new(params.input_gain_db),
             high_pass: HighPass::new(params.cutoff),
             high_pass_mix: f32::from(params.high_pass),
             dry_delay: Delay::new(DELAY_SAMPLES),
             denoiser: Box::new(dpdfnet::Denoiser::new()?),
             denoiser_mix: 0.0,
             denoiser_warmup: dpdfnet::DELAY_HOPS,
-            gate: SilenceGate::new(params.gate),
-            output_gain: Gain::new(params.output_gain_db),
+            auto_gain: AutoGain::default(),
         })
-    }
-
-    pub(crate) fn for_capture(&self, gate_enabled: bool) -> Self {
-        let mut pipeline = self.clone();
-        pipeline.gate = SilenceGate::new(gate_enabled);
-        pipeline
     }
 
     pub fn delay_samples(&self) -> usize {
@@ -222,13 +171,11 @@ impl Pipeline {
         measure: bool,
     ) -> Result<(Frame, Levels)> {
         let params = params.sanitized();
-        let mut input = *raw;
-        self.input_gain.apply(&mut input, params.input_gain_db);
-        let mut filtered = input;
+        let mut filtered = *raw;
         self.high_pass.set_cutoff(params.cutoff);
         self.high_pass.process(&mut filtered);
         blend(
-            &input,
+            raw,
             &mut filtered,
             &mut self.high_pass_mix,
             f32::from(params.high_pass),
@@ -256,14 +203,15 @@ impl Pipeline {
         }
 
         let mut output = denoised;
-        self.gate
-            .apply(&mut output, params.gate, params.gate_threshold_dbfs);
+        self.auto_gain
+            .apply(&mut output, params.auto_gain, params.gain_target_dbfs);
         output = output.map(|sample| sample.clamp(-1.0, 1.0));
 
         let levels = if measure {
             Levels {
                 stages: [
-                    [rms(&input), rms(&filtered)],
+                    [rms(raw), rms(raw)],
+                    [rms(raw), rms(&filtered)],
                     [rms(&dry), rms(&denoised)],
                     [rms(&denoised), rms(&output)],
                 ],
@@ -271,14 +219,8 @@ impl Pipeline {
         } else {
             Levels::default()
         };
-        self.output_gain.apply(&mut output, params.output_gain_db);
         Ok((output, levels))
     }
-}
-
-fn db_to_gain(db: i32) -> f32 {
-    // Keep the multiplier finite even at gain values that clip every nonzero sample.
-    10.0_f32.powf(db as f32 / 20.0).min(f32::MAX)
 }
 
 fn tracked_input_gain(samples: &[f32], power: &mut f32, target_rms: f32, decay: f32) -> f32 {

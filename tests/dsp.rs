@@ -55,7 +55,6 @@ fn butterworth_response() {
 fn dpdfnet_reduces_more_noise_at_higher_strength() {
     let moderate_params = Params {
         high_pass: false,
-        gate: false,
         attenuation: 6,
         ..Params::default()
     };
@@ -105,14 +104,14 @@ fn dpdfnet_reduces_more_noise_at_higher_strength() {
 }
 
 #[test]
-fn quiet_speech_survives_denoising_and_the_silence_gate() {
+fn quiet_speech_survives_denoising_and_auto_gain() {
     let speech = speech();
     let speech_rms = (powers(&speech) / speech.len() as f64).sqrt() as f32;
     let scale = 0.001 / speech_rms; // −60 dBFS
     let start = RATE / 3;
     let end = start + speech.len();
     let default = Params {
-        gate: true,
+        auto_gain: true,
         ..Params::default()
     };
     let template = Pipeline::new(default).unwrap();
@@ -145,15 +144,14 @@ fn quiet_speech_survives_denoising_and_the_silence_gate() {
 }
 
 #[test]
-fn chain_bypass_and_live_gate_switches_keep_the_same_delay() {
+fn chain_bypass_and_live_auto_gain_switches_keep_the_same_delay() {
     let bypass = Params {
         high_pass: false,
         denoise: false,
-        gate: false,
         ..Params::default()
     };
     let enabled = Params {
-        gate: true,
+        auto_gain: true,
         ..bypass
     };
     let delay = RATE * 50 / 1_000;
@@ -173,8 +171,9 @@ fn chain_bypass_and_live_gate_switches_keep_the_same_delay() {
             assert_eq!(chain.delay_samples(), delay);
         }
         assert!(output[..delay].iter().all(|&x| x == 0.0));
-        // The gate can fade in within the first audible block at startup.
-        assert_eq!(input[HOP..input.len() - delay], output[delay + HOP..]);
+        for (&dry, &wet) in input.iter().zip(&output[delay..]) {
+            assert_eq!(dry.is_sign_positive(), wet.is_sign_positive());
+        }
         assert!(output[delay + 1] > 0.0);
     }
 
@@ -194,10 +193,7 @@ fn chain_bypass_and_live_gate_switches_keep_the_same_delay() {
 
 #[test]
 fn full_chain_retains_speech_and_removes_noise_during_pauses() {
-    let params = Params {
-        gate: true,
-        ..Params::default()
-    };
+    let params = Params::default();
     let mut chain = Pipeline::new(params).unwrap();
     let voice = speech();
     let mut seed = 0xacf8367a;
@@ -241,93 +237,41 @@ fn full_chain_retains_speech_and_removes_noise_during_pauses() {
 }
 
 #[test]
-fn input_gain_changes_stage_levels_before_the_delayed_output() {
-    let dry = Params {
+fn auto_gain_reaches_its_target_and_protects_peaks_without_muting_quiet_audio() {
+    let bypass = Params {
         high_pass: false,
         denoise: false,
-        gate: false,
         ..Params::default()
     };
-    let mut chain = Pipeline::new(dry).unwrap();
-    let input = [0.125; HOP];
-    let delay_blocks = chain.delay_samples() / HOP;
-    for _ in 0..delay_blocks {
-        chain.process(&input, dry).unwrap();
+    let enabled = Params {
+        auto_gain: true,
+        ..bypass
+    };
+    let mut chain = Pipeline::new(enabled).unwrap();
+    let quiet = [0.02; HOP];
+    let mut steady = None;
+    for _ in 0..350 {
+        steady = Some(chain.process(&quiet, enabled).unwrap());
     }
+    let (leveled, levels) = steady.unwrap();
+    assert!((rms(&leveled) + 20.0).abs() < 0.05);
+    assert!((levels.stages[3][0] - rms(&quiet)).abs() < 0.01);
+    assert!((levels.stages[3][1] - rms(&leveled)).abs() < 0.01);
 
-    let louder = Params {
-        input_gain_db: 6,
-        ..dry
-    };
-    let (unchanged_output, levels) = chain.process(&input, louder).unwrap();
-    assert_eq!(unchanged_output, input);
-    assert!(levels.stages[0][0] > rms(&input));
-    assert_eq!(levels.stages[0][0], levels.stages[0][1]);
-    for _ in 1..delay_blocks {
-        chain.process(&input, louder).unwrap();
+    let mut transient = quiet;
+    transient[HOP / 2] = 0.95;
+    chain.process(&transient, enabled).unwrap();
+    for _ in 1..DELAY_SAMPLES / HOP {
+        chain.process(&quiet, enabled).unwrap();
     }
+    let (limited, _) = chain.process(&quiet, enabled).unwrap();
+    assert!(rms(&limited).is_finite());
+    assert!((limited[HOP / 2] - 0.891_250_9).abs() < 0.001);
 
-    let (ramp, _) = chain.process(&input, louder).unwrap();
-    let (steady, _) = chain.process(&input, louder).unwrap();
-    assert!((0.125..0.126).contains(&ramp[0]));
-    assert!(ramp.is_sorted());
-    assert!((ramp[HOP - 1] - steady[0]).abs() < 1e-6);
-    assert!((rms(&steady) - rms(&input) - 6.0).abs() < 0.01);
-}
-
-#[test]
-fn output_gain_ramps_after_the_stage_meters_and_limits_full_scale() {
-    let dry = Params {
-        high_pass: false,
-        denoise: false,
-        gate: false,
-        ..Params::default()
-    };
-    let mut chain = Pipeline::new(dry).unwrap();
-    let delay_blocks = chain.delay_samples() / HOP;
-    let input = [0.2; HOP];
-    for _ in 0..delay_blocks {
-        chain.process(&input, dry).unwrap();
+    let very_quiet = [0.0001; HOP];
+    for _ in 0..200 {
+        chain.process(&very_quiet, enabled).unwrap();
     }
-    let (unity, levels) = chain.process(&input, dry).unwrap();
-    assert_eq!(unity, input);
-
-    let louder = Params {
-        output_gain_db: 6,
-        ..dry
-    };
-    let (ramp, louder_levels) = chain.process(&input, louder).unwrap();
-    assert!((0.2..0.201).contains(&ramp[0]));
-    assert!(ramp.is_sorted());
-    let (steady, _) = chain.process(&input, louder).unwrap();
-    assert!((ramp[HOP - 1] - steady[0]).abs() < 1e-6);
-    assert!((rms(&steady) - rms(&unity) - 6.0).abs() < 0.01);
-    assert_eq!(levels.stages, louder_levels.stages);
-
-    let quiet = Params {
-        output_gain_db: -24,
-        ..dry
-    };
-    chain.process(&input, quiet).unwrap();
-    let (steady, _) = chain.process(&input, quiet).unwrap();
-    assert!((rms(&steady) - rms(&unity) + 24.0).abs() < 0.01);
-
-    let maximum = Params {
-        output_gain_db: 20,
-        ..dry
-    };
-    for _ in 0..delay_blocks {
-        chain.process(&[0.1; HOP], maximum).unwrap();
-    }
-    let (clipped, _) = chain.process(&[0.1; HOP], maximum).unwrap();
-    assert_eq!(clipped, [1.0; HOP]);
-
-    let extreme = Params {
-        output_gain_db: i32::MAX,
-        ..dry
-    };
-    for _ in 0..delay_blocks {
-        chain.process(&[0.0; HOP], extreme).unwrap();
-    }
-    assert_eq!(chain.process(&[0.0; HOP], extreme).unwrap().0, [0.0; HOP]);
+    assert_eq!(chain.process(&very_quiet, enabled).unwrap().0, very_quiet);
+    assert_eq!(chain.process(&very_quiet, bypass).unwrap().0, very_quiet);
 }

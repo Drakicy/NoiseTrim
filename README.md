@@ -59,15 +59,14 @@ If a selected audio device disconnects, NoiseTrim retries the same device in the
 
 | Control | What it does |
 | --- | --- |
+| **Echo cancellation** | Reduces the sound from your speakers that leaks back into your mic. |
 | **Low-cut filter** | Reduces low-frequency rumble with an adjustable cutoff. |
 | **Noise reduction** | Reduces background noise at the selected strength. |
-| **Silence gate** | Mutes quiet pauses after noise reduction. It is off by default and opens at −85 dBFS when enabled. |
+| **Auto gain** | Adjusts the cleaned mic toward the selected average level. |
 
-Switch each stage on or off independently. The graphs and output meter use a −100 to 0 dBFS scale. **Input gain** and **Output gain** adjust levels before and after processing in whole-decibel steps.
+Switch each stage on or off independently. Echo cancellation and Auto gain start off by default. The graphs and output meter use a −100 to 0 dBFS scale.
 
 ## Signal processing
-
-The low-cut signal feeds DPDFNet-2. The Silence gate measures DPDFNet-2's output before applying output gain.
 
 ```mermaid
 ---
@@ -77,21 +76,20 @@ config:
     rankSpacing: 22
 ---
 flowchart TD
-    Mic(["Microphone input<br/>48 kHz mono · 10 ms blocks"]) --> In["Input gain"]
-    In --> Low["Low-cut filter<br/>Butterworth"]
+    Mic(["Microphone input<br/>48 kHz mono · 10 ms blocks"]) --> AEC["Echo cancellation<br/>Sonora AEC3"]
+    Speakers(["Default speaker playback"]) -. reference .-> AEC
+    AEC --> Low["Low-cut filter<br/>Butterworth"]
     Low --> Denoise["Noise reduction<br/>DPDFNet-2 · 50 ms path"]
-    Denoise --> Gate["Silence gate<br/>10 ms RMS"]
-    Gate --> Out["Output gain"]
-    Out --> Device(["Selected output device"])
+    Denoise --> AGC["Auto gain<br/>Target level and peak protection"]
+    AGC --> Device(["Selected output device"])
 ```
 
-1. **Input gain** adjusts the signal before filtering. The range is −24 to +24 dB in 1 dB steps, with 0 dB by default.
+1. **Echo cancellation** uses Sonora's Rust port of WebRTC AEC3. It estimates speaker leakage from the playback reference and suppresses the echo left after adaptive subtraction. NoiseTrim reads the default speaker mix through WASAPI loopback on Windows and a PulseAudio-compatible sink monitor on Linux. It bypasses this stage in **Test** mode or when the reference is unavailable or points to NoiseTrim's own output. The reference stream follows capture and closes when the last listener stops. [Sonora](https://github.com/dignifiedquire/sonora)
 2. **Low-cut filter** applies a second-order Butterworth high-pass filter with a 12 dB/octave roll-off. The default cutoff is 80 Hz and can be set from 40 to 200 Hz.
 3. **Noise reduction** uses DPDFNet-2 at 48 kHz. A peak-limited boost brings quiet input toward −30 dBFS RMS, and NoiseTrim reverses that boost after the denoiser's delay. **Strength** sets the attenuation limit. At 0 dB, the signal bypasses enhancement. At the 100 dB default, the model runs at full strength. Intermediate values mix in a delay-aligned copy of the input. [DPDFNet on GitHub](https://github.com/ceva-ip/DPDFNet)
-4. **Silence gate** measures the RMS level of each 10 ms output block and opens on the block that reaches the threshold. The default opening threshold is −85 dBFS, and the closing threshold is 6 dB lower. After 200 ms below the closing threshold, the gate fades out over 16 ms. It fades in over 8 ms.
-5. **Output gain** adjusts the gated signal from −24 to +24 dB in 1 dB steps, with 0 dB by default. Output samples are limited to full scale and resampled to the playback device's rate as needed.
+4. **Auto gain** tracks the RMS of the cleaned signal and adjusts it toward **−20 dBFS** by default. Its target ranges from −30 to −14 dBFS. Gain rises gradually, comes down faster, and stops adapting to signals below −65 dBFS. After a quiet pause it returns toward unity. Peak protection caps the stage's output at −1 dBFS.
 
-The processing delay is 50 ms with the Silence gate on or off. Audio devices and playback buffering can add latency.
+The DPDFNet-2 path has 50 ms of processing delay. Active echo cancellation adds about 9 ms of algorithmic delay. Auto gain runs on the existing block and adds no lookahead. Audio devices and playback buffering can add latency.
 
 On Linux and Windows x64, DPDFNet-2 uses Ceva's bundled W7A8 kernels on CPUs with AVX2 and FMA. CPUs without those instructions use the built-in Tract implementation.
 

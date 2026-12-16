@@ -7,9 +7,6 @@ use std::{
 use noisetrim::dsp::{HOP, Params, Pipeline, RATE};
 
 const SAMPLES_PER_MS: usize = RATE / 1_000;
-const PAUSE: usize = 2_500 * SAMPLES_PER_MS;
-const LEAD_IN: usize = 100 * SAMPLES_PER_MS;
-const QUIET_SPEECH_RMS: f64 = 0.001; // −60 dBFS
 const MIN_PASSING_PAIRS: usize = 5;
 
 struct SpeechPair {
@@ -95,7 +92,6 @@ fn bypass() -> Params {
     Params {
         high_pass: false,
         denoise: false,
-        gate: false,
         ..Params::default()
     }
 }
@@ -251,73 +247,32 @@ fn noise_reduction_improves_the_paired_recordings() {
 }
 
 #[test]
-fn silence_gate_preserves_speech_starts_at_the_default_threshold() {
-    let dry = Params::default();
-    assert!(!dry.gate);
-    assert_eq!(dry.gate_threshold_dbfs, -85);
-    let gated = Params { gate: true, ..dry };
-    let mut silent_pauses = [0; 2];
+fn auto_gain_levels_quiet_speech() {
+    let dry = bypass();
+    let leveled = Params {
+        auto_gain: true,
+        ..dry
+    };
+    assert_eq!(leveled.gain_target_dbfs, -20);
     for pair in &PAIRS {
-        let (clean, noisy) = pair.audio();
-        let trim = pair.onset_ms * SAMPLES_PER_MS - LEAD_IN;
-        let (clean, noisy) = (&clean[trim..], &noisy[trim..]);
-        let quiet_gain = (QUIET_SPEECH_RMS / (energy(clean) / clean.len() as f64).sqrt()) as f32;
-        let scale = speech_scale(noisy, clean) as f32;
-        for (index, (condition, gain)) in [("original", 1.0), ("quiet", quiet_gain)]
-            .into_iter()
-            .enumerate()
-        {
-            let mut input: Vec<_> = noisy.iter().map(|sample| sample * gain).collect();
-            input.extend((0..PAUSE).map(|index| {
-                let index = index % noisy.len();
-                (noisy[index] - scale * clean[index]) * gain
-            }));
-            let resume = input.len();
-            input.extend(noisy.iter().map(|sample| sample * gain));
-            let before = run(&input, dry);
-            let after = run(&input, gated);
-
-            let start = resume + LEAD_IN..resume + 2 * LEAD_IN;
-            let reference = &clean[LEAD_IN..2 * LEAD_IN];
-            // Weight the gate's measured gain by the clean speech in the first 100 ms.
-            let onset_power: f64 = before[start.clone()]
-                .iter()
-                .zip(&after[start])
-                .zip(reference)
-                .map(|((&x, &y), &voice)| {
-                    let gain = if x.abs() > 1e-10 { y / x } else { 1.0 };
-                    (f64::from(voice) * f64::from(gain)).powi(2)
-                })
-                .sum();
-            let onset_db = db_ratio(onset_power, energy(reference));
-            let pause = resume - 1_800 * SAMPLES_PER_MS..resume - 300 * SAMPLES_PER_MS;
-            let before_pause = energy(&before[pause.clone()]);
-            let after_pause = energy(&after[pause]);
-            let pause_db = db_ratio(after_pause, before_pause);
-            eprintln!(
-                "{} ({condition}): onset {onset_db:+.2} dB, pause {pause_db:+.1} dB",
-                pair.name
-            );
-            assert!(
-                onset_db >= -1.0,
-                "{} ({condition}): clipped speech onset",
-                pair.name
-            );
-            assert!(
-                after_pause <= before_pause,
-                "{} ({condition}): pause grew louder",
-                pair.name
-            );
-            silent_pauses[index] += usize::from(after_pause == 0.0);
-        }
-    }
-    eprintln!(
-        "Silent pauses at original and quiet levels: {silent_pauses:?}/{}",
-        PAIRS.len()
-    );
-    assert!(
-        silent_pauses
+        let (clean, _) = pair.audio();
+        let clean = &clean[pair.onset_ms * SAMPLES_PER_MS..];
+        let quiet_gain = (0.02 / (energy(clean) / clean.len() as f64).sqrt()) as f32;
+        let input: Vec<_> = clean
             .iter()
-            .all(|&count| count >= MIN_PASSING_PAIRS)
-    );
+            .cycle()
+            .take(RATE * 7)
+            .map(|sample| sample * quiet_gain)
+            .collect();
+        let output = run(&input, leveled);
+        let settled = RATE * 4..input.len();
+        let change = db_ratio(energy(&output[settled.clone()]), energy(&input[settled]));
+        eprintln!("{}: quiet speech {change:+.1} dB", pair.name);
+        assert!(
+            change > 3.0 && change <= 18.1,
+            "{}: {change:+.1} dB",
+            pair.name
+        );
+        assert!(output.iter().all(|sample| sample.abs() <= 0.892));
+    }
 }

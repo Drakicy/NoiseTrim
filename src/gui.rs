@@ -12,8 +12,7 @@ use serde::{Deserialize, Serialize};
 use noisetrim::{
     audio::{Devices, Dropouts, Listener, Route, Session, State},
     dsp::{
-        FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_GAIN_DB, MAX_GATE_THRESHOLD_DBFS, MIN_GAIN_DB,
-        MIN_GATE_THRESHOLD_DBFS, Params,
+        FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_GAIN_TARGET_DBFS, MIN_GAIN_TARGET_DBFS, Params,
     },
 };
 
@@ -514,11 +513,6 @@ impl NoiseTrim {
                 self.state() == Some(State::Running),
                 self.session.as_ref().map(Session::dropouts),
             );
-            ui.columns(2, |columns| {
-                let params = &mut self.preferences.params;
-                gain_control(&mut columns[0], "Input gain", &mut params.input_gain_db);
-                gain_control(&mut columns[1], "Output gain", &mut params.output_gain_db);
-            });
         });
         ui.add_space(section_gap);
     }
@@ -739,6 +733,14 @@ impl NoiseTrim {
             &self.history,
             0,
             false,
+            |ui| stage_header(ui, "Echo cancellation", &mut params.echo_cancel),
+            |_| {},
+        );
+        stage(
+            ui,
+            &self.history,
+            1,
+            false,
             |ui| stage_header(ui, "Low-cut filter", &mut params.high_pass),
             |ui| {
                 slider(
@@ -753,7 +755,7 @@ impl NoiseTrim {
         stage(
             ui,
             &self.history,
-            1,
+            2,
             false,
             |ui| stage_header(ui, "Noise reduction", &mut params.denoise),
             |ui| {
@@ -771,22 +773,20 @@ impl NoiseTrim {
         stage(
             ui,
             &self.history,
-            2,
+            3,
             true,
-            |ui| stage_header(ui, "Silence gate", &mut params.gate),
+            |ui| stage_header(ui, "Auto gain", &mut params.auto_gain),
             |ui| {
                 slider(
                     ui,
-                    "Threshold",
+                    "Target level",
                     egui::Slider::new(
-                        &mut params.gate_threshold_dbfs,
-                        MIN_GATE_THRESHOLD_DBFS..=MAX_GATE_THRESHOLD_DBFS,
+                        &mut params.gain_target_dbfs,
+                        MIN_GAIN_TARGET_DBFS..=MAX_GAIN_TARGET_DBFS,
                     )
                     .suffix(" dBFS"),
                 )
-                .on_hover_text(
-                    "Level that opens the gate. The gate closes 6 dB lower after a 200 ms hold.",
-                );
+                .on_hover_text("Target average level for the cleaned microphone.");
             },
         );
     }
@@ -1060,40 +1060,6 @@ fn mode_switch(ui: &mut Ui, current: Mode, can_route: bool, can_listen: bool) ->
         .inner
 }
 
-fn gain_control(ui: &mut Ui, label: &str, gain: &mut i32) {
-    let title = ui.label(RichText::new(label).size(12.0).color(MUTED));
-    control_row(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let height = ui.spacing().interact_size.y;
-        let button_size = vec2(30.0, height);
-        let name = label.to_ascii_lowercase();
-        if ui
-            .add_enabled(*gain > MIN_GAIN_DB, Button::new("−").min_size(button_size))
-            .on_hover_text(format!("Decrease {name} by 1 dB"))
-            .clicked()
-        {
-            *gain -= 1;
-        }
-        editable(ui, |ui| {
-            ui.add_sized(
-                vec2(PARAMETER_VALUE_WIDTH, height),
-                egui::DragValue::new(gain)
-                    .range(MIN_GAIN_DB..=MAX_GAIN_DB)
-                    .suffix(" dB")
-                    .update_while_editing(false),
-            )
-            .labelled_by(title.id)
-        });
-        if ui
-            .add_enabled(*gain < MAX_GAIN_DB, Button::new("+").min_size(button_size))
-            .on_hover_text(format!("Increase {name} by 1 dB"))
-            .clicked()
-        {
-            *gain += 1;
-        }
-    });
-}
-
 fn level_fraction(db: f32) -> f32 {
     ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0)
 }
@@ -1135,7 +1101,7 @@ fn level_meter(ui: &mut Ui, db: f32, running: bool, dropouts: Option<Dropouts>) 
     }
     response.on_hover_ui(|ui| {
         ui.label(format!(
-            "Output level after gain. The display bottoms out at {FLOOR_DB:.0} dBFS."
+            "Level sent to the output. The display bottoms out at {FLOOR_DB:.0} dBFS."
         ));
         if let Some(stats) = dropouts
             && (stats.underruns > 0 || stats.input_samples > 0 || stats.output_samples > 0)
@@ -1285,9 +1251,9 @@ fn stage(
         }
         header(ui);
         let height = if fill_column {
-            (ui.available_height() - CONTROL_ROW_HEIGHT - ui.spacing().item_spacing.y).max(80.0)
+            (ui.available_height() - CONTROL_ROW_HEIGHT - ui.spacing().item_spacing.y).max(54.0)
         } else {
-            80.0
+            54.0
         };
         graph(ui, history, index, height);
         controls(ui);
@@ -1381,24 +1347,23 @@ mod tests {
             fn flush(&mut self) {}
         }
 
-        let legacy = r#"(params:(output_gain_db:-4.6, attenuation:18.6, gate:false, threshold:0.6, close_frames:6, denoise:false, NOISE_MODE), automatic_update_checks:false, virtual_mic_listener:false, continuous_outputs:["always-on"], listeners:{"playback":"recorder"})"#;
+        let legacy = r#"(params:(input_gain_db:6, output_gain_db:-4.6, attenuation:18.6, gate:true, threshold:0.6, close_frames:6, denoise:false, NOISE_MODE), automatic_update_checks:false, virtual_mic_listener:false, continuous_outputs:["always-on"], listeners:{"playback":"recorder"})"#;
         for field in ["", "noise_mode:Performance", "noise_mode:Quality"] {
             let mut storage = TestStorage(Some(legacy.replace("NOISE_MODE", field)));
             let mut old: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
-            assert_eq!(old.params.input_gain_db, 0);
-            assert_eq!(old.params.output_gain_db, -5);
             assert_eq!(old.params.attenuation, 19);
-            assert_eq!(old.params.gate_threshold_dbfs, -85);
-            assert!(!old.params.denoise && !old.params.gate && !old.automatic_update_checks);
+            assert_eq!(old.params.gain_target_dbfs, -20);
+            assert!(!old.params.denoise && !old.params.auto_gain && !old.params.echo_cancel);
+            assert!(!old.automatic_update_checks);
             assert_eq!(
                 old.listeners.get("playback").map(String::as_str),
                 Some("recorder")
             );
 
             assert!(old.listener_for_output("always-on") == Listener::default());
-            old.params.input_gain_db = -3;
-            old.params.output_gain_db = 150;
-            old.params.gate_threshold_dbfs = -90;
+            old.params.echo_cancel = true;
+            old.params.auto_gain = true;
+            old.params.gain_target_dbfs = -23;
             old.set_listener_for_output(
                 "detected-output",
                 Listener::Device("detected-recording".into()),
@@ -1406,9 +1371,9 @@ mod tests {
             eframe::set_value(&mut storage, SETTINGS_KEY, &old);
             assert!(!storage.0.as_ref().unwrap().contains("noise_mode"));
             let current: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
-            assert_eq!(current.params.input_gain_db, -3);
             assert_eq!(current.params.attenuation, 19);
-            assert_eq!(current.params.gate_threshold_dbfs, -90);
+            assert_eq!(current.params.gain_target_dbfs, -23);
+            assert!(current.params.echo_cancel && current.params.auto_gain);
             assert!(current.listener_for_output("always-on") == Listener::default());
             assert!(current.listener_for_output("new-cable") == Listener::default());
             assert!(matches!(
@@ -1420,12 +1385,11 @@ mod tests {
                 Some("recorder")
             );
             let capped = Params {
-                input_gain_db: -150,
+                gain_target_dbfs: -150,
                 ..current.params
             }
             .sanitized();
-            assert_eq!(capped.input_gain_db, -24);
-            assert_eq!(capped.output_gain_db, 24);
+            assert_eq!(capped.gain_target_dbfs, -30);
         }
     }
 

@@ -251,54 +251,48 @@ pub enum State {
 }
 
 struct Controls {
-    input_gain_db: AtomicI32,
     flags: AtomicU32,
     cutoff: AtomicU32,
     attenuation: AtomicI32,
-    gate_threshold_dbfs: AtomicI32,
-    output_gain_db: AtomicI32,
+    gain_target_dbfs: AtomicI32,
 }
 
 impl Controls {
     fn new(params: Params) -> Self {
         let controls = Self {
-            input_gain_db: AtomicI32::new(0),
             flags: AtomicU32::new(0),
             cutoff: AtomicU32::new(0),
             attenuation: AtomicI32::new(0),
-            gate_threshold_dbfs: AtomicI32::new(0),
-            output_gain_db: AtomicI32::new(0),
+            gain_target_dbfs: AtomicI32::new(0),
         };
         controls.store(params);
         controls
     }
 
     fn store(&self, params: Params) {
-        self.input_gain_db.store(params.input_gain_db, Relaxed);
         self.flags.store(
             u32::from(params.high_pass)
                 | (u32::from(params.denoise) << 1)
-                | (u32::from(params.gate) << 2),
+                | (u32::from(params.echo_cancel) << 2)
+                | (u32::from(params.auto_gain) << 3),
             Relaxed,
         );
         self.cutoff.store(params.cutoff.to_bits(), Relaxed);
         self.attenuation.store(params.attenuation, Relaxed);
-        self.gate_threshold_dbfs
-            .store(params.gate_threshold_dbfs, Relaxed);
-        self.output_gain_db.store(params.output_gain_db, Relaxed);
+        self.gain_target_dbfs
+            .store(params.gain_target_dbfs, Relaxed);
     }
 
     fn load(&self) -> Params {
         let flags = self.flags.load(Relaxed);
         Params {
-            input_gain_db: self.input_gain_db.load(Relaxed),
             high_pass: flags & 1 != 0,
             denoise: flags & 2 != 0,
-            gate: flags & 4 != 0,
+            echo_cancel: flags & 4 != 0,
+            auto_gain: flags & 8 != 0,
             cutoff: f32::from_bits(self.cutoff.load(Relaxed)),
             attenuation: self.attenuation.load(Relaxed),
-            gate_threshold_dbfs: self.gate_threshold_dbfs.load(Relaxed),
-            output_gain_db: self.output_gain_db.load(Relaxed),
+            gain_target_dbfs: self.gain_target_dbfs.load(Relaxed),
         }
     }
 }
@@ -626,7 +620,7 @@ impl Worker {
                 let next_state = if demand {
                     if active.is_none() {
                         routing.check_endpoint()?;
-                        match self.open_streams(input, routing, template, params.gate) {
+                        match self.open_streams(input, routing, template, params.echo_cancel) {
                             Ok(streams) => {
                                 active = Some(streams);
                                 #[cfg(target_os = "windows")]
@@ -653,11 +647,18 @@ impl Worker {
 
             if let Some(streams) = &mut active {
                 let processed = streams.check(&self.meters, now).and_then(|()| {
-                    streams
-                        .capture
-                        .tick(params, &self.meters, &mut self.telemetry, |audio| {
-                            streams.output.write(audio)
-                        })
+                    streams.echo.update(
+                        params.echo_cancel && !matches!(routing, Routing::DefaultOutput),
+                        routing.output_id(),
+                        now,
+                    );
+                    streams.capture.tick(
+                        params,
+                        &self.meters,
+                        &mut self.telemetry,
+                        &mut streams.echo,
+                        |audio| streams.output.write(audio),
+                    )
                 });
                 match processed {
                     Ok(true) => {
@@ -689,17 +690,24 @@ impl Worker {
         input: &str,
         routing: &Routing,
         template: &Pipeline,
-        gate_enabled: bool,
+        echo_enabled: bool,
     ) -> Result<Streams> {
         let input = device(input, true).context("Find the selected microphone")?;
+        let mut echo = echo_reference::EchoReference::default();
+        echo.update(
+            echo_enabled && !matches!(routing, Routing::DefaultOutput),
+            routing.output_id(),
+            Instant::now(),
+        );
         #[cfg(native_pipewire)]
         if let Routing::Native(source) = routing {
-            let pipeline = template.for_capture(gate_enabled);
+            let pipeline = template.clone();
             let output = Output::open_native(source, self.meters.clone());
             let capture = Active::new_native(source, &input.id()?, pipeline, self.meters.clone())?;
             return Ok(Streams {
                 capture,
                 output,
+                echo,
                 capture_activity: StreamActivity::new(self.meters.capture_frames.load(Relaxed)),
                 playback_activity: StreamActivity::new(self.meters.playback_frames.load(Relaxed)),
                 pulse: None,
@@ -709,14 +717,11 @@ impl Worker {
         #[cfg(target_os = "linux")]
         let pulse = virtual_mic::StreamDevices::new(&input.id()?, &destination.id()?)?;
         let output = Output::open(destination, self.meters.clone())?;
-        let capture = Active::new(
-            input,
-            template.for_capture(gate_enabled),
-            self.meters.clone(),
-        )?;
+        let capture = Active::new(input, template.clone(), self.meters.clone())?;
         Ok(Streams {
             capture,
             output,
+            echo,
             capture_activity: StreamActivity::new(self.meters.capture_frames.load(Relaxed)),
             playback_activity: StreamActivity::new(self.meters.playback_frames.load(Relaxed)),
             #[cfg(target_os = "linux")]
@@ -750,6 +755,7 @@ fn can_reconnect(error: &anyhow::Error) -> bool {
 struct Streams {
     capture: Active,
     output: Output,
+    echo: echo_reference::EchoReference,
     capture_activity: StreamActivity,
     playback_activity: StreamActivity,
     #[cfg(target_os = "linux")]
@@ -890,6 +896,15 @@ impl Routing {
                 endpoint.poll_interval(),
             ),
         })
+    }
+
+    fn output_id(&self) -> Option<&str> {
+        match self {
+            Self::Hardware(id) => Some(id),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::WatchedOutput(id, _) => Some(id),
+            _ => None,
+        }
     }
 
     fn destination(&self) -> Result<Device> {
@@ -1109,6 +1124,7 @@ impl Active {
         params: Params,
         meters: &Meters,
         telemetry: &mut Producer<Levels>,
+        echo: &mut echo_reference::EchoReference,
         mut send: impl FnMut(&Frame) -> Result<()>,
     ) -> Result<bool> {
         if let Ok(error) = self.errors.try_recv() {
@@ -1144,10 +1160,15 @@ impl Active {
             if self.fill == HOP {
                 self.hop_count = (self.hop_count + 1) % 5;
                 let measure = self.hop_count == 0 && meters.enabled.load(Relaxed);
-                let (audio, levels) = self.pipeline.process_frame(&self.frame, params, measure)?;
+                let canceled = echo.process(&self.frame);
+                let source = canceled.as_ref().unwrap_or(&self.frame);
+                let (audio, mut levels) = self.pipeline.process_frame(source, params, measure)?;
                 self.fill = 0;
                 send(&audio)?;
                 if measure {
+                    if canceled.is_some() {
+                        levels.stages[0][0] = crate::dsp::rms(&self.frame);
+                    }
                     let _ = telemetry.push(levels);
                 }
             }
@@ -1191,6 +1212,8 @@ macro_rules! pcm_format {
         }
     };
 }
+
+mod echo_reference;
 
 fn open_capture(
     device: &Device,
