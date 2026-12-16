@@ -253,10 +253,8 @@ fn auto_gain_reaches_its_target_and_protects_peaks_without_muting_quiet_audio() 
     for _ in 0..350 {
         steady = Some(chain.process(&quiet, enabled).unwrap());
     }
-    let (leveled, levels) = steady.unwrap();
+    let (leveled, _) = steady.unwrap();
     assert!((rms(&leveled) + 20.0).abs() < 0.05);
-    assert!((levels.stages[3][0] - rms(&quiet)).abs() < 0.01);
-    assert!((levels.stages[3][1] - rms(&leveled)).abs() < 0.01);
 
     let mut transient = quiet;
     transient[HOP / 2] = 0.95;

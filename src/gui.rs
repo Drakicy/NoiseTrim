@@ -49,6 +49,7 @@ const DEVICE_LABEL_WIDTH: f32 = 100.0;
 const MODE_SWITCH_WIDTH: f32 = 152.0;
 const CONTROL_HEADER_HEIGHT: f32 = 46.0;
 const STAGE_HEADER_HEIGHT: f32 = 28.0;
+const STAGE_GRAPH_HEIGHT: f32 = 75.0;
 const HISTORY: usize = 120;
 const DBFS_TICKS: [(f32, &str); 6] = [
     (FLOOR_DB, "−100"),
@@ -732,7 +733,6 @@ impl NoiseTrim {
             ui,
             &self.history,
             0,
-            false,
             |ui| stage_header(ui, "Echo cancellation", &mut params.echo_cancel),
             |_| {},
         );
@@ -740,7 +740,6 @@ impl NoiseTrim {
             ui,
             &self.history,
             1,
-            false,
             |ui| stage_header(ui, "Low-cut filter", &mut params.high_pass),
             |ui| {
                 slider(
@@ -756,7 +755,6 @@ impl NoiseTrim {
             ui,
             &self.history,
             2,
-            false,
             |ui| stage_header(ui, "Noise reduction", &mut params.denoise),
             |ui| {
                 slider(
@@ -770,25 +768,19 @@ impl NoiseTrim {
                 );
             },
         );
-        stage(
-            ui,
-            &self.history,
-            3,
-            true,
-            |ui| stage_header(ui, "Auto gain", &mut params.auto_gain),
-            |ui| {
-                slider(
-                    ui,
-                    "Target level",
-                    egui::Slider::new(
-                        &mut params.gain_target_dbfs,
-                        MIN_GAIN_TARGET_DBFS..=MAX_GAIN_TARGET_DBFS,
-                    )
-                    .suffix(" dBFS"),
+        card().show(ui, |ui| {
+            stage_header(ui, "Auto gain", &mut params.auto_gain);
+            slider(
+                ui,
+                "Target level",
+                egui::Slider::new(
+                    &mut params.gain_target_dbfs,
+                    MIN_GAIN_TARGET_DBFS..=MAX_GAIN_TARGET_DBFS,
                 )
-                .on_hover_text("Target average level for the cleaned microphone.");
-            },
-        );
+                .suffix(" dBFS"),
+            )
+            .on_hover_text("Target average level for the cleaned microphone.");
+        });
     }
 
     fn check_updates(&mut self, ctx: &egui::Context) {
@@ -1241,28 +1233,21 @@ fn stage(
     ui: &mut Ui,
     history: &VecDeque<Levels>,
     index: usize,
-    fill_column: bool,
     header: impl FnOnce(&mut Ui),
     controls: impl FnOnce(&mut Ui),
 ) {
     card().show(ui, |ui| {
-        if fill_column {
-            ui.set_min_height(ui.available_height());
-        }
         header(ui);
-        let height = if fill_column {
-            (ui.available_height() - CONTROL_ROW_HEIGHT - ui.spacing().item_spacing.y).max(54.0)
-        } else {
-            54.0
-        };
-        graph(ui, history, index, height);
+        graph(ui, history, index);
         controls(ui);
     });
 }
 
-fn graph(ui: &mut Ui, history: &VecDeque<Levels>, stage: usize, height: f32) {
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+fn graph(ui: &mut Ui, history: &VecDeque<Levels>, stage: usize) {
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), STAGE_GRAPH_HEIGHT),
+        Sense::hover(),
+    );
     let plot = Rect::from_min_max(
         pos2(rect.left() + 31.0, rect.top() + 5.0),
         pos2(rect.right() - 4.0, rect.bottom() - 5.0),
