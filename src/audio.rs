@@ -29,6 +29,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
 
 use denoiser::DenoiserPreparation;
+#[cfg(native_pipewire)]
+use playback_queue::GraphLead;
 use playback_queue::{LateAudio, PlaybackQueue};
 
 use crate::{
@@ -1038,7 +1040,7 @@ impl Output {
     fn open_native(source: &std::rc::Rc<pipewire::Source>, meters: Arc<Meters>) -> Self {
         let (queue, receiver) = RingBuffer::new(RATE / 4);
         let (_error_tx, errors) = mpsc::sync_channel(2);
-        let stream = source.playback(pipewire_playback(receiver, meters.clone()));
+        let stream = source.playback(pipewire_playback(receiver, meters.clone(), Instant::now));
         Self {
             _stream: AudioStream::PipeWirePlayback { stream },
             queue,
@@ -1403,14 +1405,16 @@ where
 fn pipewire_playback(
     mut ring: Consumer<f32>,
     meters: Arc<Meters>,
+    clock: impl Fn() -> Instant + Send,
 ) -> impl FnMut(&mut [f32]) + Send {
     let mut primed = false;
     let mut late = LateAudio::default();
     let mut target = 2 * HOP;
     let mut input_dropped = meters.input_dropped.load(Relaxed);
-    let mut playback_at = Instant::now();
+    let mut playback_at = clock();
+    let mut lead = GraphLead::new(target, playback_at);
     move |data| {
-        let now = Instant::now();
+        let now = clock();
         let dropped = meters.input_dropped.load(Relaxed);
         let available = ring.slots();
         let frames = data.len();
@@ -1429,37 +1433,44 @@ fn pipewire_playback(
             late = LateAudio::default();
             primed = false;
             target = 2 * HOP;
+            lead = GraphLead::new(target, now);
         }
-        if needed > target {
-            target = needed;
+        let next_target = lead.observe(needed, now);
+        if next_target > target {
             primed = false;
         }
+        let smaller_target = next_target < target;
+        target = next_target;
         input_dropped = dropped;
         playback_at = now;
         meters.playback_frames.fetch_add(frames as u32, Relaxed);
-        data.fill(0.0);
         late.discard(&mut ring);
         primed |= ring.slots() >= target;
         if primed {
-            // Recover from a capture burst without replaying stale audio.
-            let surplus = ring.slots().saturating_sub(target + 3 * HOP);
-            if surplus > 0 {
-                let trim = ring.slots() - target;
-                if let Ok(chunk) = ring.read_chunk(trim) {
+            // Same-clock streams cannot drain excess lead on their own.
+            let queued = ring.slots();
+            if smaller_target || queued > target + 3 * HOP {
+                let trim = queued.saturating_sub(target);
+                if trim > 0
+                    && let Ok(chunk) = ring.read_chunk(trim)
+                {
                     chunk.commit_all();
+                    meters.output_dropped.fetch_add(trim as u32, Relaxed);
                 }
-                meters.output_dropped.fetch_add(trim as u32, Relaxed);
             }
             let (played, missing) = ring.pop_partial_slice(data);
             for sample in played {
                 *sample = sample.clamp(-1.0, 1.0);
             }
             if !missing.is_empty() {
+                missing.fill(0.0);
                 meters.underruns.fetch_add(1, Relaxed);
             }
             if late.complete_period(missing.len()) {
                 primed = false;
             }
+        } else {
+            data.fill(0.0);
         }
         if meters.enabled.load(Relaxed) {
             let power: f32 = data.iter().map(|sample| sample * sample).sum();
@@ -1476,7 +1487,7 @@ fn pipewire_playback(
 fn pipewire_render_discards_late_samples_and_recovers_after_a_lost_quantum() -> Result<()> {
     let (mut output, input) = RingBuffer::new(8 * HOP);
     let meters = Arc::new(Meters::new());
-    let mut render = pipewire_playback(input, meters);
+    let mut render = pipewire_playback(input, meters, Instant::now);
     let mut data = [0.0; HOP];
 
     output.push_entire_slice(&[0.1; 2 * HOP])?;
@@ -1497,6 +1508,43 @@ fn pipewire_render_discards_late_samples_and_recovers_after_a_lost_quantum() -> 
     output.push_entire_slice(&[0.6; 2 * HOP])?;
     render(&mut data);
     assert_eq!(data, [0.6; HOP]);
+    Ok(())
+}
+
+#[cfg(all(test, native_pipewire))]
+#[test]
+fn pipewire_render_releases_excess_lead_after_a_quantum_decrease() -> Result<()> {
+    let meters = Arc::new(Meters::new());
+    let (mut output, input) = RingBuffer::new(8 * HOP);
+    let simulated_ms = Arc::new(AtomicU32::new(0));
+    let clock = {
+        let simulated_ms = simulated_ms.clone();
+        let start = Instant::now();
+        move || start + Duration::from_millis(u64::from(simulated_ms.load(Relaxed)))
+    };
+    let mut render = pipewire_playback(input, meters.clone(), clock);
+    output.push_entire_slice(&[0.25; 5 * HOP])?;
+    let mut large = [0.0; 4 * HOP];
+    render(&mut large);
+    assert_eq!(large, [0.25; 4 * HOP]);
+
+    let mut small = [0.0; HOP];
+    for i in 1..=201 {
+        output.push_entire_slice(&[0.25; HOP])?;
+        if i == 1 {
+            output.push_entire_slice(&[0.25; 3 * HOP])?;
+        }
+        simulated_ms.store(i * 10, Relaxed);
+        render(&mut small);
+        assert_eq!(small, [0.25; HOP]);
+        if i < 200 {
+            assert_eq!(meters.output_dropped.load(Relaxed), 0);
+        }
+    }
+
+    assert_eq!(meters.output_dropped.load(Relaxed), (3 * HOP) as u32);
+    assert_eq!(meters.underruns.load(Relaxed), 0);
+    assert_eq!(output.slots(), 7 * HOP);
     Ok(())
 }
 

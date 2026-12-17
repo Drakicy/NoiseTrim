@@ -72,6 +72,37 @@ impl PlaybackQueue {
     }
 }
 
+/// Track PipeWire's recent quantum so a temporary increase can drain again.
+#[cfg(native_pipewire)]
+pub(super) struct GraphLead {
+    target: usize,
+    smaller_peak: usize,
+    reduce_at: Instant,
+}
+
+#[cfg(native_pipewire)]
+impl GraphLead {
+    pub(super) fn new(target: usize, now: Instant) -> Self {
+        Self {
+            target,
+            smaller_peak: 0,
+            reduce_at: now + PEAK_WINDOW,
+        }
+    }
+
+    pub(super) fn observe(&mut self, needed: usize, now: Instant) -> usize {
+        if needed >= self.target {
+            *self = Self::new(needed, now);
+        } else {
+            self.smaller_peak = self.smaller_peak.max(needed);
+            if now >= self.reduce_at {
+                *self = Self::new(self.smaller_peak, now);
+            }
+        }
+        self.target
+    }
+}
+
 /// Tracks audio whose playback slot has already been filled with silence.
 #[derive(Default)]
 pub(super) struct LateAudio {
@@ -82,7 +113,9 @@ pub(super) struct LateAudio {
 impl LateAudio {
     pub(super) fn discard(&mut self, input: &mut rtrb::Consumer<f32>) {
         let discard = self.pending.min(input.slots());
-        if let Ok(chunk) = input.read_chunk(discard) {
+        if discard != 0
+            && let Ok(chunk) = input.read_chunk(discard)
+        {
             chunk.commit_all();
             self.pending -= discard;
         }
@@ -109,6 +142,21 @@ impl LateAudio {
 mod tests {
     use super::*;
     use crate::resample::Drift;
+
+    #[cfg(native_pipewire)]
+    #[test]
+    fn graph_lead_recovers_after_a_larger_quantum_without_ignoring_recent_peaks() {
+        let start = Instant::now();
+        let mut lead = GraphLead::new(960, start);
+        assert_eq!(lead.observe(2_400, start), 2_400);
+        assert_eq!(lead.observe(960, start + Duration::from_secs(1)), 2_400);
+        assert_eq!(
+            lead.observe(1_440, start + Duration::from_millis(1_500)),
+            2_400
+        );
+        assert_eq!(lead.observe(960, start + Duration::from_secs(2)), 1_440);
+        assert_eq!(lead.observe(960, start + Duration::from_secs(4)), 960);
+    }
 
     #[test]
     fn a_short_shared_period_starts_with_one_hop_of_headroom() {
