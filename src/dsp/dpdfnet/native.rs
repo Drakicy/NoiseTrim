@@ -1,4 +1,4 @@
-use std::{ffi::c_char, io::Read, ptr::NonNull};
+use std::{ffi::c_char, io::Read, ptr::NonNull, sync::OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
@@ -10,6 +10,7 @@ const MODEL_ID: i32 = 2;
 const MODEL_HASH: &str = "7f0575a5cec0ba4ffd8f8bd657e06d007e4ccdd955d76faab922b9d3291dc14b";
 const WEIGHTS: &[u8] = include_bytes!("native/weights.f32.gz");
 const WEIGHTS_HASH: &str = "cb7248b8fccbff7b32f254ec2ed0061e604514b2ccd98d997cd081a876424e7b";
+static MODEL_MATCHES_WEIGHTS: OnceLock<bool> = OnceLock::new();
 
 #[repr(C)]
 struct ContextHandle {
@@ -69,23 +70,12 @@ impl NativeModel {
             "Unexpected native DPDFNet-2 model dimensions"
         );
         ensure!(
-            hash(MODEL) == MODEL_HASH,
+            *MODEL_MATCHES_WEIGHTS.get_or_init(|| hash(MODEL) == MODEL_HASH),
             "Native weights target a different model"
         );
-        let mut bytes = vec![0; info.weight_floats * size_of::<f32>()];
-        GzDecoder::new(WEIGHTS).read_exact(&mut bytes)?;
-        ensure!(
-            hash(&bytes) == WEIGHTS_HASH,
-            "Check native DPDFNet-2 weights"
-        );
-        let weights: Vec<f32> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&word| f32::from_le_bytes(word))
-            .collect();
+        let weights = read_weights(info.weight_floats)?;
         let mut native_seeds = vec![0.0; info.state_floats];
-        // The size of both the weight and state buffers was checked against the native metadata.
+        // Both buffers were allocated using the lengths from the native metadata.
         ensure!(
             unsafe { dpdfnet_init_state(MODEL_ID, native_seeds.as_mut_ptr()) } == 0,
             "Read native DPDFNet-2 initial state"
@@ -133,6 +123,30 @@ impl Drop for NativeModel {
         // Creation transfers sole ownership of the context to this value.
         unsafe { dpdfnet_destroy(self.model.as_ptr()) };
     }
+}
+
+fn read_weights(count: usize) -> Result<Vec<f32>> {
+    let mut weights = vec![0.0f32; count];
+    // This backend only builds on little-endian x86-64. The initialized floats
+    // are contiguous, any f32 bit pattern is valid, and the byte slice borrows
+    // the buffer exclusively until decompression and validation are complete.
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(weights.as_mut_ptr().cast(), size_of_val(weights.as_slice()))
+    };
+    let mut decoder = GzDecoder::new(WEIGHTS);
+    decoder
+        .read_exact(bytes)
+        .context("Decompress DPDFNet-2 weights")?;
+    // Read through the gzip trailer, including its checksum.
+    ensure!(
+        decoder.read(&mut [0])? == 0,
+        "Unexpected DPDFNet-2 weight length"
+    );
+    ensure!(
+        hash(bytes) == WEIGHTS_HASH,
+        "Check native DPDFNet-2 weights"
+    );
+    Ok(weights)
 }
 
 fn hash(bytes: &[u8]) -> String {

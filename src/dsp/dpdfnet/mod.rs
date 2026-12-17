@@ -181,11 +181,12 @@ impl Denoiser {
             POWER_DECAY_PER_HOP,
         );
         let mut samples = [0.0; WINDOW];
-        samples[..HOP].copy_from_slice(&self.input_history);
-        self.input_history = input.map(|sample| sample * gain);
-        samples[HOP..].copy_from_slice(&self.input_history);
-        for (sample, &window) in samples.iter_mut().zip(&self.window) {
-            *sample *= window;
+        let (previous, current) = samples.split_at_mut(HOP);
+        for i in 0..HOP {
+            previous[i] = self.input_history[i] * self.window[i];
+            let normalized = input[i] * gain;
+            self.input_history[i] = normalized;
+            current[i] = normalized * self.window[HOP + i];
         }
 
         let mut spectrum = [Complex32::default(); BINS];
@@ -230,7 +231,7 @@ impl Denoiser {
 ))]
 #[test]
 fn selects_native_dpdfnet_on_compatible_cpus() -> Result<()> {
-    let model = Denoiser::new()?;
+    let mut model = Denoiser::new()?;
     let supports_native = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
     assert_eq!(matches!(&*model.model, Model::Native(_)), supports_native);
     if supports_native {
@@ -242,6 +243,13 @@ fn selects_native_dpdfnet_on_compatible_cpus() -> Result<()> {
                 .zip(model.initial_state.iter())
                 .all(|(a, b)| (a - b).abs() <= 1e-6)
         );
+    } else {
+        let mut output = [0.0; HOP];
+        for _ in 0..=DELAY_HOPS {
+            model.process(&[0.01; HOP], &mut output)?;
+        }
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        assert!(output.iter().any(|sample| *sample != 0.0));
     }
     Ok(())
 }

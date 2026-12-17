@@ -91,7 +91,7 @@ flowchart TD
 
 The DPDFNet-2 path has 50 ms of processing delay. Active echo cancellation adds 7.25 ms of processing delay, including resampling and buffering between 8 ms and 10 ms blocks. Output gain and peak protection run on the existing block and add no lookahead. Audio devices and playback buffering can add latency.
 
-On Linux and Windows x64, DPDFNet-2 uses Ceva's bundled W7A8 kernels on CPUs with AVX2 and FMA. CPUs without those instructions use the built-in Tract implementation.
+On Linux and Windows x64, DPDFNet-2 uses Ceva's bundled W7A8 kernels on CPUs with AVX2 and FMA. When supported by the CPU, operating system, and build toolchain, the kernels use 256-bit AVX-VNNI or AVX512-VNNI dot products. The native AVX2 kernels handle other AVX2/FMA CPUs. Machines missing either AVX2 or FMA use the built-in Tract implementation.
 
 With PipeWire, NoiseTrim captures and exposes its virtual microphone directly in the same graph with a requested 10 ms quantum. Processing runs on a separate worker. The render queue starts with two 10 ms hops of lead at that quantum, fills a missed deadline with silence and discards late audio. PulseAudio routing remains available.
 

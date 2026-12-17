@@ -136,19 +136,42 @@ fn build_native_dpdfnet(fused_assembly: bool) {
         .flag("namespace2.h")
         .define("DPDF_MODEL_SIZE", "2")
         .define("DPDF_X86_DISPATCH", None);
-    let vnni = if fused_assembly {
+    if fused_assembly {
         backend
             .define("DPDF_QASM64", None)
             .define("DPDF_QFUSED64", None)
             .define("DPDF_QFUSED256", None)
             .define("DPDF_QPAIR_FIXED", None)
             .define("DPDF_QPAIR_FUSED64", None);
-        supports_vnni_assembly()
+    }
+    let mut vnni = backend.clone();
+    let mut avx512_vnni = backend.clone();
+    if msvc_flags {
+        // Keep ordinary instructions at AVX2. The probed intrinsics emit VNNI.
+        vnni.flag("/arch:AVX2");
+        avx512_vnni.flag("/arch:AVX2");
     } else {
-        false
-    };
-    if vnni {
+        vnni.flags(["-mavx2", "-mfma", "-mavxvnni"]);
+        avx512_vnni.flags([
+            "-mavx2",
+            "-mfma",
+            "-mavx512f",
+            "-mavx512vl",
+            "-mavx512vnni",
+            "-mprefer-vector-width=256",
+        ]);
+    }
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("avx512-vnni");
+    fs::create_dir_all(&dir).expect("Create AVX512-VNNI build directory");
+    avx512_vnni.out_dir(dir).define("DPDF_INT8_AVX512", None);
+    let vnni = supports_vnni(&vnni, "vex", "_mm256_dpbusd_avx_epi32", msvc_flags).then_some(vnni);
+    let avx512_vnni = supports_vnni(&avx512_vnni, "evex", "_mm256_dpbusd_epi32", msvc_flags)
+        .then_some(avx512_vnni);
+    if vnni.is_some() {
         backend.define("DPDF_HAS_AVX_VNNI", None);
+    }
+    if avx512_vnni.is_some() {
+        backend.define("DPDF_HAS_AVX512_VNNI", None);
     }
 
     let mut objects = base.file(src.join("runtime.c")).compile_intermediates();
@@ -179,24 +202,42 @@ fn build_native_dpdfnet(fused_assembly: bool) {
         avx2.flag("-mf16c");
     }
     compile(avx2, &[common.join("fp16.c")]);
+    let assembly = |isa: &str| {
+        [
+            common.join(format!("qdot64_fixed_{isa}.S")),
+            common.join(format!("qdot4pair_fixed_{isa}.S")),
+            model.join(format!("qaffine64_fused_{isa}.S")),
+            model.join(format!("qaffine256_fused_{isa}.S")),
+            model.join(format!("qaffine4pair64_fused_{isa}.S")),
+        ]
+    };
     if fused_assembly {
-        let isas: &[&str] = if vnni { &["avx2", "vnni"] } else { &["avx2"] };
-        for isa in isas {
-            compile(
-                backend.clone(),
-                &[
-                    common.join(format!("qdot64_fixed_{isa}.S")),
-                    common.join(format!("qdot4pair_fixed_{isa}.S")),
-                    model.join(format!("qaffine64_fused_{isa}.S")),
-                    model.join(format!("qaffine256_fused_{isa}.S")),
-                    model.join(format!("qaffine4pair64_fused_{isa}.S")),
-                ],
-            );
+        compile(backend, &assembly("avx2"));
+    }
+    if let Some(build) = vnni {
+        compile(build.clone(), &[common.join("int8_vnni.c")]);
+        if fused_assembly {
+            compile(build, &assembly("vnni"));
         }
     }
-    if vnni {
-        backend.flag("-mavx2").flag("-mfma").flag("-mavxvnni");
-        compile(backend, &[common.join("int8_vnni.c")]);
+    if let Some(mut build) = avx512_vnni {
+        let mut avx512_objects = build
+            .clone()
+            .file(common.join("int8_vnni.c"))
+            .compile_intermediates();
+        if fused_assembly {
+            // Reuse the generated assembly with the AVX512-VNNI encoding.
+            build.define("vex", "evex");
+            avx512_objects.extend(build.files(assembly("vnni")).compile_intermediates());
+        }
+        // Give the archive members distinct names even when they use the same source.
+        for object in avx512_objects {
+            let mut name = std::ffi::OsString::from("avx512-");
+            name.push(object.file_name().expect("Find VNNI object filename"));
+            let renamed = object.with_file_name(name);
+            fs::rename(object, &renamed).expect("Name AVX512-VNNI archive member");
+            objects.push(renamed);
+        }
     }
     cc::Build::new()
         .objects(objects)
@@ -206,13 +247,32 @@ fn build_native_dpdfnet(fused_assembly: bool) {
     }
 }
 
-fn supports_vnni_assembly() -> bool {
-    let probe_path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("vnni.c");
-    fs::write(&probe_path, "#include <immintrin.h>\nint probe(__m256i x) { x = _mm256_dpbusd_avx_epi32(x, x, x); return __builtin_cpu_supports(\"avxvnni\") + _mm256_extract_epi32(x, 0); }\n").expect("Write AVX-VNNI compiler probe");
-    cc::Build::new()
+fn supports_vnni(build: &cc::Build, encoding: &str, intrinsic: &str, msvc: bool) -> bool {
+    let probe_path =
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("vnni-{encoding}.c"));
+    let asm = if msvc {
+        String::new()
+    } else {
+        format!(r#"__asm__ volatile ("%{{{encoding}%}} vpdpbusd %0, %0, %0" : "+x"(x));"#)
+    };
+    fs::write(
+        &probe_path,
+        format!(
+            r#"#include <immintrin.h>
+__m256i probe(__m256i x) {{
+    x = {intrinsic}(x, x, x);
+    {asm}
+    return x;
+}}
+"#,
+        ),
+    )
+    .expect("Write VNNI compiler probe");
+    build
+        .clone()
         .file(probe_path)
-        .flag("-mavxvnni")
         .cargo_warnings(false)
+        .warnings_into_errors(true)
         .try_compile_intermediates()
         .is_ok()
 }

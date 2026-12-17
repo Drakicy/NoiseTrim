@@ -1,4 +1,4 @@
-/* Optional AVX-VNNI translation unit, entered only after CPU detection. */
+/* Optional VNNI translation unit, entered only after CPU detection. */
 #include "int8_matrix.h"
 #include <immintrin.h>
 #include <math.h>

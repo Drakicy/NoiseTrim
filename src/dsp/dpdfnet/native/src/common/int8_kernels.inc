@@ -1,4 +1,4 @@
-/* Shared AVX2/VNNI kernels. Instantiated in two translation units so the
+/* Shared AVX2/VNNI kernels. Instantiated in separate translation units so the
  * AVX2 path never contains instructions unavailable on an older CPU.
  * Quantization is unchanged: u8 activations <=254 and signed weights <=63.
  * Pair products fit i16, and K<=512 bounds the complete sum within i32. */
@@ -10,7 +10,13 @@
 #define DPDF_NO_INLINE __attribute__((noinline))
 #endif
 #ifdef DPDF_INT8_VNNI
+#ifdef DPDF_INT8_AVX512
+#define DPDF_DOT4(sum,a,w) _mm256_dpbusd_epi32(sum,a,w)
+#define DPDF_VPDPBUSD "%{evex%} vpdpbusd "
+#else
 #define DPDF_DOT4(sum,a,w) _mm256_dpbusd_avx_epi32(sum,a,w)
+#define DPDF_VPDPBUSD "%{vex%} vpdpbusd "
+#endif
 #include "int8_vnni_aliases.h"
 #else
 #define DPDF_DOT4(sum,a,w) _mm256_add_epi32(sum,_mm256_madd_epi16( \
@@ -21,25 +27,32 @@
 #define DPDF_USE_QPAIR_FUSED64
 #endif
 
-static void quantize(const float *x,int8_t *out,int k,float *scale,int *zp) {
+static DPDF_FORCE_INLINE void activation_range(const float *x,int k,float *low,float *high) {
     __m256 lo=_mm256_setzero_ps(),hi=lo;
-    for (int j=0;j<k;j+=8) { __m256 v=_mm256_loadu_ps(x+j); lo=_mm256_min_ps(lo,v); hi=_mm256_max_ps(hi,v); }
-    /* Reduce in registers. The scalar reference starts at zero and ignores
-     * unordered comparisons; a zero second operand preserves that behavior. */
+    for (int j=0;j<k;j+=8) {
+        __m256 v=_mm256_loadu_ps(x+j);
+        lo=_mm256_min_ps(lo,v); hi=_mm256_max_ps(hi,v);
+    }
+    /* Preserve the original reduction order and its zero operands. */
     lo=_mm256_min_ps(lo,_mm256_setzero_ps());
     hi=_mm256_max_ps(hi,_mm256_setzero_ps());
     __m128 low4=_mm_min_ps(_mm256_castps256_ps128(lo),_mm256_extractf128_ps(lo,1));
     __m128 high4=_mm_max_ps(_mm256_castps256_ps128(hi),_mm256_extractf128_ps(hi,1));
     low4=_mm_min_ps(low4,_mm_movehl_ps(low4,low4));
     high4=_mm_max_ps(high4,_mm_movehl_ps(high4,high4));
-    float low=_mm_cvtss_f32(_mm_min_ss(low4,_mm_shuffle_ps(low4,low4,0x55)));
-    float high=_mm_cvtss_f32(_mm_max_ss(high4,_mm_shuffle_ps(high4,high4,0x55)));
-    if (low==high) { memset(out,0,k); *scale=1; *zp=0; return; }
-    *scale=(high-low)/254.0f;
-    *zp=(int)nearbyintf(-low / *scale);
-    if (*zp<0) *zp=0;
-    if (*zp>254) *zp=254;
-    __m256 inv=_mm256_set1_ps(1.0f / *scale),z=_mm256_set1_ps((float)*zp);
+    *low=_mm_cvtss_f32(_mm_min_ss(low4,_mm_shuffle_ps(low4,low4,0x55)));
+    *high=_mm_cvtss_f32(_mm_max_ss(high4,_mm_shuffle_ps(high4,high4,0x55)));
+}
+
+static DPDF_FORCE_INLINE void store_activation8(int8_t *out,__m256i q) {
+    __m128i p=_mm_packs_epi32(_mm256_castsi256_si128(q),_mm256_extracti128_si256(q,1));
+    p=_mm_packus_epi16(p,p);
+    p=_mm_min_epu8(p,_mm_set1_epi8((char)254));
+    _mm_storel_epi64((__m128i *)out,p);
+}
+
+static DPDF_FORCE_INLINE void pack_activation(const float *x,int8_t *out,int k,float inverse,int zp) {
+    const __m256 inv=_mm256_set1_ps(inverse),z=_mm256_set1_ps((float)zp);
     int j=0;
     for (;j+31<k;j+=32) {
         __m256i q[4];
@@ -48,7 +61,6 @@ static void quantize(const float *x,int8_t *out,int k,float *scale,int *zp) {
             q[t]=_mm256_cvtps_epi32(v);
         }
         __m256i p=_mm256_packus_epi16(_mm256_packs_epi32(q[0],q[1]),_mm256_packs_epi32(q[2],q[3]));
-        /* The two packs saturate to [0,255]; one byte min gives [0,254]. */
         p=_mm256_min_epu8(p,_mm256_set1_epi8((char)254));
         /* AVX2 packs within 128-bit lanes: reorder four-byte groups. */
         p=_mm256_permutevar8x32_epi32(p,_mm256_setr_epi32(0,4,1,5,2,6,3,7));
@@ -56,117 +68,50 @@ static void quantize(const float *x,int8_t *out,int k,float *scale,int *zp) {
     }
     for (;j<k;j+=8) {
         __m256 v=_mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(x+j),inv),z);
-        __m256i q=_mm256_cvtps_epi32(v);
-        __m128i p=_mm_packs_epi32(_mm256_castsi256_si128(q),_mm256_extracti128_si256(q,1));
-        p=_mm_packus_epi16(p,p);
-        p=_mm_min_epu8(p,_mm_set1_epi8((char)254));
-        _mm_storel_epi64((__m128i *)(out+j),p);
+        store_activation8(out+j,_mm256_cvtps_epi32(v));
     }
 }
 
-static DPDF_FORCE_INLINE void quantize64(
-        const float *x,int8_t *out,float *scale,int *zp) {
-    const int k=64;
-    __m256 lo=_mm256_setzero_ps(),hi=lo;
-    for (int j=0;j<k;j+=8) { __m256 v=_mm256_loadu_ps(x+j); lo=_mm256_min_ps(lo,v); hi=_mm256_max_ps(hi,v); }
-    /* Reduce in registers. The scalar reference starts at zero and ignores
-     * unordered comparisons; a zero second operand preserves that behavior. */
-    lo=_mm256_min_ps(lo,_mm256_setzero_ps());
-    hi=_mm256_max_ps(hi,_mm256_setzero_ps());
-    __m128 low4=_mm_min_ps(_mm256_castps256_ps128(lo),_mm256_extractf128_ps(lo,1));
-    __m128 high4=_mm_max_ps(_mm256_castps256_ps128(hi),_mm256_extractf128_ps(hi,1));
-    low4=_mm_min_ps(low4,_mm_movehl_ps(low4,low4));
-    high4=_mm_max_ps(high4,_mm_movehl_ps(high4,high4));
-    float low=_mm_cvtss_f32(_mm_min_ss(low4,_mm_shuffle_ps(low4,low4,0x55)));
-    float high=_mm_cvtss_f32(_mm_max_ss(high4,_mm_shuffle_ps(high4,high4,0x55)));
+/* Inline the fixed K=64 call so the compiler can unroll its packing loop. */
+static DPDF_FORCE_INLINE void quantize_row(const float *x,int8_t *out,int k,float *scale,int *zp) {
+    float low,high;
+    activation_range(x,k,&low,&high);
     if (low==high) { memset(out,0,k); *scale=1; *zp=0; return; }
     *scale=(high-low)/254.0f;
     *zp=(int)nearbyintf(-low / *scale);
     if (*zp<0) *zp=0;
     if (*zp>254) *zp=254;
-    __m256 inv=_mm256_set1_ps(1.0f / *scale),z=_mm256_set1_ps((float)*zp);
-    int j=0;
-    for (;j+31<k;j+=32) {
-        __m256i q[4];
-        for (int t=0;t<4;++t) {
-            __m256 v=_mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(x+j+t*8),inv),z);
-            q[t]=_mm256_cvtps_epi32(v);
-        }
-        __m256i p=_mm256_packus_epi16(_mm256_packs_epi32(q[0],q[1]),_mm256_packs_epi32(q[2],q[3]));
-        /* The two packs saturate to [0,255]; one byte min gives [0,254]. */
-        p=_mm256_min_epu8(p,_mm256_set1_epi8((char)254));
-        /* AVX2 packs within 128-bit lanes: reorder four-byte groups. */
-        p=_mm256_permutevar8x32_epi32(p,_mm256_setr_epi32(0,4,1,5,2,6,3,7));
-        _mm256_storeu_si256((__m256i *)(out+j),p);
-    }
-    for (;j<k;j+=8) {
-        __m256 v=_mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(x+j),inv),z);
-        __m256i q=_mm256_cvtps_epi32(v);
-        __m128i p=_mm_packs_epi32(_mm256_castsi256_si128(q),_mm256_extracti128_si256(q,1));
-        p=_mm_packus_epi16(p,p);
-        p=_mm_min_epu8(p,_mm_set1_epi8((char)254));
-        _mm_storel_epi64((__m128i *)(out+j),p);
-    }
+    pack_activation(x,out,k,1.0f / *scale,*zp);
+}
+
+static void quantize(const float *x,int8_t *out,int k,float *scale,int *zp) {
+    quantize_row(x,out,k,scale,zp);
+}
+
+static DPDF_FORCE_INLINE void quantize64(const float *x,int8_t *out,float *scale,int *zp) {
+    quantize_row(x,out,64,scale,zp);
 }
 
 #ifndef DPDF_INT8_VNNI
-/* Four independent K64 rows: exact divisions and original packing order. */
+/* Four independent K64 rows with the same divisions and packing order. */
 static void quantize4_64(const float *input,int8_t *output,float *scales,int *zps) {
-    const int k=64; float lows[4],highs[4],inverses[4];
-    for(int row=0;row<4;++row) {
-        const float *x=input+row*64;
-    __m256 lo=_mm256_setzero_ps(),hi=lo;
-    for (int j=0;j<k;j+=8) { __m256 v=_mm256_loadu_ps(x+j); lo=_mm256_min_ps(lo,v); hi=_mm256_max_ps(hi,v); }
-    /* Reduce in registers. The scalar reference starts at zero and ignores
-     * unordered comparisons; a zero second operand preserves that behavior. */
-    lo=_mm256_min_ps(lo,_mm256_setzero_ps());
-    hi=_mm256_max_ps(hi,_mm256_setzero_ps());
-    __m128 low4=_mm_min_ps(_mm256_castps256_ps128(lo),_mm256_extractf128_ps(lo,1));
-    __m128 high4=_mm_max_ps(_mm256_castps256_ps128(hi),_mm256_extractf128_ps(hi,1));
-    low4=_mm_min_ps(low4,_mm_movehl_ps(low4,low4));
-    high4=_mm_max_ps(high4,_mm_movehl_ps(high4,high4));
-    float low=_mm_cvtss_f32(_mm_min_ss(low4,_mm_shuffle_ps(low4,low4,0x55)));
-    float high=_mm_cvtss_f32(_mm_max_ss(high4,_mm_shuffle_ps(high4,high4,0x55)));
-
-        lows[row]=low;highs[row]=high;
-        if(low==high) {
-            for(int r=0;r<4;++r) quantize(input+r*64,output+r*64,64,scales+r,zps+r);
+    float lows[4],highs[4],inverses[4];
+    for (int row=0;row<4;++row) {
+        activation_range(input+row*64,64,lows+row,highs+row);
+        if (lows[row]==highs[row]) {
+            for (int r=0;r<4;++r) quantize64(input+r*64,output+r*64,scales+r,zps+r);
             return;
         }
     }
-    __m128 l=_mm_loadu_ps(lows),h=_mm_loadu_ps(highs);
-    __m128 s=_mm_div_ps(_mm_sub_ps(h,l),_mm_set1_ps(254.0f));
-    _mm_storeu_ps(scales,s);
-    __m128i points=_mm_cvtps_epi32(_mm_div_ps(_mm_sub_ps(_mm_setzero_ps(),l),s));
+    const __m128 low=_mm_loadu_ps(lows),high=_mm_loadu_ps(highs);
+    const __m128 scale=_mm_div_ps(_mm_sub_ps(high,low),_mm_set1_ps(254.0f));
+    _mm_storeu_ps(scales,scale);
+    __m128i points=_mm_cvtps_epi32(_mm_div_ps(_mm_sub_ps(_mm_setzero_ps(),low),scale));
     points=_mm_min_epi32(_mm_set1_epi32(254),_mm_max_epi32(_mm_setzero_si128(),points));
     _mm_storeu_si128((__m128i *)zps,points);
-    _mm_storeu_ps(inverses,_mm_div_ps(_mm_set1_ps(1.0f),s));
-    for(int row=0;row<4;++row) {
-        const float *x=input+row*64;int8_t *out=output+row*64;
-        __m256 inv=_mm256_set1_ps(inverses[row]),z=_mm256_set1_ps((float)zps[row]);
-    int j=0;
-    for (;j+31<k;j+=32) {
-        __m256i q[4];
-        for (int t=0;t<4;++t) {
-            __m256 v=_mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(x+j+t*8),inv),z);
-            q[t]=_mm256_cvtps_epi32(v);
-        }
-        __m256i p=_mm256_packus_epi16(_mm256_packs_epi32(q[0],q[1]),_mm256_packs_epi32(q[2],q[3]));
-        /* The two packs saturate to [0,255]; one byte min gives [0,254]. */
-        p=_mm256_min_epu8(p,_mm256_set1_epi8((char)254));
-        /* AVX2 packs within 128-bit lanes: reorder four-byte groups. */
-        p=_mm256_permutevar8x32_epi32(p,_mm256_setr_epi32(0,4,1,5,2,6,3,7));
-        _mm256_storeu_si256((__m256i *)(out+j),p);
-    }
-    for (;j<k;j+=8) {
-        __m256 v=_mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(x+j),inv),z);
-        __m256i q=_mm256_cvtps_epi32(v);
-        __m128i p=_mm_packs_epi32(_mm256_castsi256_si128(q),_mm256_extracti128_si256(q,1));
-        p=_mm_packus_epi16(p,p);
-        p=_mm_min_epu8(p,_mm_set1_epi8((char)254));
-        _mm_storel_epi64((__m128i *)(out+j),p);
-    }
-    }
+    _mm_storeu_ps(inverses,_mm_div_ps(_mm_set1_ps(1.0f),scale));
+    for (int row=0;row<4;++row)
+        pack_activation(input+row*64,output+row*64,64,inverses[row],zps[row]);
 }
 #endif
 
@@ -570,7 +515,7 @@ int dpdf_qaffine_cm64_vnni(const dpdf_qmatrix *q,const float *x,const float *bia
 static int qaffine_cm64_avx2(const dpdf_qmatrix *q,const float *x,const float *bias,float *y,int rows)
 #endif
 {
- if(!q || q->k!=64 || q->n!=64 || q->affine!=DPDF_QAFFINE_IMPL || rows<=0 || rows>480 || rows%8) return 0;
+ if(q->k!=64 || q->n!=64 || rows<=0 || rows>480 || rows%8) return 0;
  size_t bytes=(size_t)rows*64*sizeof(float);uintptr_t a=(uintptr_t)x,b=(uintptr_t)y;
  if(a<=b ? b-a<bytes : a-b<bytes) return 0;
  for(int f=0;f<rows;f+=8) {
@@ -600,18 +545,18 @@ static int qaffine_cm64_avx2(const dpdf_qmatrix *q,const float *x,const float *b
    __m256 t6=_mm256_castsi256_ps(_mm256_andnot_si256(_mm256_castps_si256(empty),_mm256_cvtps_epi32(_mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(x+(c+6)*rows+f),inv),z))));
    __m256 t7=_mm256_castsi256_ps(_mm256_andnot_si256(_mm256_castps_si256(empty),_mm256_cvtps_epi32(_mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(x+(c+7)*rows+f),inv),z))));
    CM_TRANSPOSE8(t0,t1,t2,t3,t4,t5,t6,t7);
-   {__m256i qi=_mm256_castps_si256(t0);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+0*64+c),p);}
-   {__m256i qi=_mm256_castps_si256(t1);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+1*64+c),p);}
-   {__m256i qi=_mm256_castps_si256(t2);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+2*64+c),p);}
-   {__m256i qi=_mm256_castps_si256(t3);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+3*64+c),p);}
-   {__m256i qi=_mm256_castps_si256(t4);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+4*64+c),p);}
-   {__m256i qi=_mm256_castps_si256(t5);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+5*64+c),p);}
-   {__m256i qi=_mm256_castps_si256(t6);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+6*64+c),p);}
-   {__m256i qi=_mm256_castps_si256(t7);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+7*64+c),p);}
+   store_activation8(activation+0*64+c,_mm256_castps_si256(t0));
+   store_activation8(activation+1*64+c,_mm256_castps_si256(t1));
+   store_activation8(activation+2*64+c,_mm256_castps_si256(t2));
+   store_activation8(activation+3*64+c,_mm256_castps_si256(t3));
+   store_activation8(activation+4*64+c,_mm256_castps_si256(t4));
+   store_activation8(activation+5*64+c,_mm256_castps_si256(t5));
+   store_activation8(activation+6*64+c,_mm256_castps_si256(t6));
+   store_activation8(activation+7*64+c,_mm256_castps_si256(t7));
   }
   for(int r=0;r<8;r+=4) for(int c=0;c<64;c+=16) {
 #ifdef _MSC_VER
-   /* Reuse the AVX2 intrinsics kernel because MSVC cannot assemble the loop below. */
+   /* Reuse the intrinsics kernel because MSVC cannot assemble the loop below. */
    __m256i sums[8];
    qdot4pair(activation+r*64,q->packed+c*64,q->packed+(c+8)*64,64,sums);
    __m256i s0=sums[0],s1=sums[1],s2=sums[2],s3=sums[3];
@@ -629,17 +574,17 @@ static int qaffine_cm64_avx2(const dpdf_qmatrix *q,const float *x,const float *b
      * VPDPBUSD preserves the exact bounded integer reduction. */
     __asm__ volatile (
       "vpbroadcastd 0(%[a]), %%ymm14\n\t"
-      "%{vex%} vpdpbusd %[w0], %%ymm14, %[s0]\n\t"
-      "%{vex%} vpdpbusd %[w1], %%ymm14, %[t0]\n\t"
+      DPDF_VPDPBUSD "%[w0], %%ymm14, %[s0]\n\t"
+      DPDF_VPDPBUSD "%[w1], %%ymm14, %[t0]\n\t"
       "vpbroadcastd 64(%[a]), %%ymm14\n\t"
-      "%{vex%} vpdpbusd %[w0], %%ymm14, %[s1]\n\t"
-      "%{vex%} vpdpbusd %[w1], %%ymm14, %[t1]\n\t"
+      DPDF_VPDPBUSD "%[w0], %%ymm14, %[s1]\n\t"
+      DPDF_VPDPBUSD "%[w1], %%ymm14, %[t1]\n\t"
       "vpbroadcastd 128(%[a]), %%ymm14\n\t"
-      "%{vex%} vpdpbusd %[w0], %%ymm14, %[s2]\n\t"
-      "%{vex%} vpdpbusd %[w1], %%ymm14, %[t2]\n\t"
+      DPDF_VPDPBUSD "%[w0], %%ymm14, %[s2]\n\t"
+      DPDF_VPDPBUSD "%[w1], %%ymm14, %[t2]\n\t"
       "vpbroadcastd 192(%[a]), %%ymm14\n\t"
-      "%{vex%} vpdpbusd %[w0], %%ymm14, %[s3]\n\t"
-      "%{vex%} vpdpbusd %[w1], %%ymm14, %[t3]\n\t"
+      DPDF_VPDPBUSD "%[w0], %%ymm14, %[s3]\n\t"
+      DPDF_VPDPBUSD "%[w1], %%ymm14, %[t3]\n\t"
       : [s0] "+&x"(s0), [s1] "+&x"(s1), [s2] "+&x"(s2), [s3] "+&x"(s3),
         [t0] "+&x"(t0), [t1] "+&x"(t1), [t2] "+&x"(t2), [t3] "+&x"(t3)
       : [a] "r"(a), [w0] "x"(w0), [w1] "x"(w1)
@@ -706,3 +651,4 @@ static int qaffine_cm64_avx2(const dpdf_qmatrix *q,const float *x,const float *b
 #undef CM_TRANSPOSE8
 
 #undef DPDF_DOT4
+#undef DPDF_VPDPBUSD

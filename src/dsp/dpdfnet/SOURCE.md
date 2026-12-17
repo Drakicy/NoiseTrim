@@ -9,9 +9,10 @@ runtime from DPDFNet commit `8f26a6edbd0199778c19af83ac91672b4ed48ed6`.
 [Pinned optimized runtime](https://github.com/ceva-ip/DPDFNet/tree/8f26a6edbd0199778c19af83ac91672b4ed48ed6/optimized_inference)
 
 `native/manifest.json` pins the ONNX export and the float32 weights.
-Linux uses fused assembly, with AVX-VNNI when the compiler and CPU support
-it. Windows uses the AVX2 intrinsics. NoiseTrim adapts the native dispatcher
-to build model 2 and keeps compiler compatibility changes for MSVC.
+Linux uses fused assembly and Windows uses compiler intrinsics. Both can use
+AVX-VNNI or AVX512-VNNI dot products in 256-bit registers. The dispatcher
+checks CPU and operating system support before selecting a compiled variant.
+The native AVX2 kernels and the Tract ONNX runner cover older CPUs.
 The source and weights are covered by `native/LICENSE-Apache`.
 
 The native backend loads the generated initial state directly. NoiseTrim’s model tests compare that state against the pinned ONNX export.

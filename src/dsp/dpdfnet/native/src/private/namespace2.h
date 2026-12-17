@@ -77,20 +77,29 @@
 #define dpdf_transpose_scalar dpdfnet2_private_transpose_scalar
 
 /* Optional INT8 instruction variants; still private per model. */
-#define dpdf_has_avx_vnni dpdfnet2_private_has_avx_vnni
+#define dpdf_select_qisa dpdfnet2_private_select_qisa
 #define dpdf_qaffine_avx2 dpdfnet2_private_qaffine_avx2
 #define dpdf_qaffine_pair_avx2 dpdfnet2_private_qaffine_pair_avx2
-#define dpdf_qaffine_vnni dpdfnet2_private_qaffine_vnni
-#define dpdf_qaffine_pair_vnni dpdfnet2_private_qaffine_pair_vnni
 #define dpdf_qaffine_impl dpdfnet2_private_qaffine_impl
 #define dpdf_qpair_impl dpdfnet2_private_qpair_impl
-#define dpdf_qdot64_fixed_vnni dpdfnet2_private_qdot64_fixed_vnni
-#define dpdf_qdot4pair64_vnni dpdfnet2_private_qdot4pair64_vnni
-#define dpdf_qdot4pair96_vnni dpdfnet2_private_qdot4pair96_vnni
-#define dpdf_qaffine64_fused_vnni dpdfnet2_private_qaffine64_fused_vnni
-#define dpdf_qaffine256_fused_vnni dpdfnet2_private_qaffine256_fused_vnni
-#define dpdf_qaffine4pair64_fused_vnni dpdfnet2_private_qaffine4pair64_fused_vnni
+#ifdef DPDF_INT8_AVX512
+#define DPDF_VNNI_SYMBOL(name) dpdfnet2_private_##name##_avx512_vnni
+#else
+#define DPDF_VNNI_SYMBOL(name) dpdfnet2_private_##name##_vnni
+#endif
+#define dpdf_qaffine_vnni DPDF_VNNI_SYMBOL(qaffine)
+#define dpdf_qaffine_pair_vnni DPDF_VNNI_SYMBOL(qaffine_pair)
+#define dpdf_qaffine_cm64_vnni DPDF_VNNI_SYMBOL(qaffine_cm64)
+#define dpdf_qdot64_fixed_vnni DPDF_VNNI_SYMBOL(qdot64_fixed)
+#define dpdf_qdot4pair64_vnni DPDF_VNNI_SYMBOL(qdot4pair64)
+#define dpdf_qdot4pair96_vnni DPDF_VNNI_SYMBOL(qdot4pair96)
+#define dpdf_qaffine64_fused_vnni DPDF_VNNI_SYMBOL(qaffine64_fused)
+#define dpdf_qaffine256_fused_vnni DPDF_VNNI_SYMBOL(qaffine256_fused)
+#define dpdf_qaffine4pair64_fused_vnni DPDF_VNNI_SYMBOL(qaffine4pair64_fused)
+
+#define dpdf_qaffine_avx512_vnni dpdfnet2_private_qaffine_avx512_vnni
+#define dpdf_qaffine_pair_avx512_vnni dpdfnet2_private_qaffine_pair_avx512_vnni
+#define dpdf_qaffine_cm64_avx512_vnni dpdfnet2_private_qaffine_cm64_avx512_vnni
 
 #define dpdf_qaffine_cm64 dpdfnet2_private_qaffine_cm64
-#define dpdf_qaffine_cm64_vnni dpdfnet2_private_qaffine_cm64_vnni
 #define dpdf_dense_run_cm64 dpdfnet2_private_dense_run_cm64
