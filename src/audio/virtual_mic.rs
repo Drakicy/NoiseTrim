@@ -746,9 +746,9 @@ mod tests {
                 session.state == State::Running,
                 "Test playback stopped during metering"
             );
-            Ok(session.speech_db() > -60.0)
+            Ok(session.average_output_db() > -60.0)
         })
-        .context("Display the average speech level through local playback")?;
+        .context("Display the average output level through local playback")?;
         let sources: Vec<SourceInfo> = server.list(Command::GetSourceInfoList)?;
         ensure!(
             sources
@@ -761,7 +761,7 @@ mod tests {
         while session.levels.pop().is_ok() {}
         thread::sleep(POLL_INTERVAL);
         ensure!(
-            session.levels.pop().is_err() && session.speech_db() == FLOOR_DB,
+            session.levels.pop().is_err() && session.average_output_db() == FLOOR_DB,
             "Metering continued while hidden"
         );
         ensure!(capture_count()? == 1 && playback_count()? == 1);

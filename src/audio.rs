@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use playback_queue::{LateAudio, PlaybackQueue};
 
 use crate::{
-    dsp::{FLOOR_DB, Frame, HOP, Levels, Params, Pipeline, RATE, SpeechLevel, db_from_power},
+    dsp::{FLOOR_DB, Frame, HOP, Levels, OutputAverage, Params, Pipeline, RATE, db_from_power},
     resample::{Converter, Drift},
 };
 
@@ -302,7 +302,7 @@ impl Controls {
 struct Meters {
     enabled: AtomicBool,
     output: AtomicU32,
-    speech: AtomicU32,
+    average_output: AtomicU32,
     echo_reference_ready: AtomicBool,
     underruns: AtomicU32,
     input_dropped: AtomicU32,
@@ -318,7 +318,7 @@ impl Meters {
         Self {
             enabled: AtomicBool::new(true),
             output: AtomicU32::new(FLOOR_DB.to_bits()),
-            speech: AtomicU32::new(FLOOR_DB.to_bits()),
+            average_output: AtomicU32::new(FLOOR_DB.to_bits()),
             echo_reference_ready: AtomicBool::new(false),
             underruns: AtomicU32::new(0),
             input_dropped: AtomicU32::new(0),
@@ -332,7 +332,7 @@ impl Meters {
 
     fn clear_levels(&self) {
         self.output.store(FLOOR_DB.to_bits(), Relaxed);
-        self.speech.store(FLOOR_DB.to_bits(), Relaxed);
+        self.average_output.store(FLOOR_DB.to_bits(), Relaxed);
     }
 }
 
@@ -489,8 +489,8 @@ impl Session {
         f32::from_bits(self.meters.output.load(Relaxed))
     }
 
-    pub fn speech_db(&self) -> f32 {
-        f32::from_bits(self.meters.speech.load(Relaxed))
+    pub fn average_output_db(&self) -> f32 {
+        f32::from_bits(self.meters.average_output.load(Relaxed))
     }
 
     pub fn set_metering(&self, enabled: bool) {
@@ -1076,7 +1076,7 @@ struct Active {
     input: Consumer<f32>,
     errors: Receiver<anyhow::Error>,
     pipeline: Pipeline,
-    speech_level: Option<SpeechLevel>,
+    output_average: Option<OutputAverage>,
     input_converter: Option<Converter>,
     input_buffer: Vec<f32>,
     frame: Frame,
@@ -1116,7 +1116,7 @@ impl Active {
             input: capture_rx,
             errors,
             pipeline,
-            speech_level: None,
+            output_average: None,
             input_converter,
             input_buffer: vec![0.0; input_chunk],
             frame: [0.0; HOP],
@@ -1142,7 +1142,7 @@ impl Active {
             input: capture_rx,
             errors,
             pipeline,
-            speech_level: None,
+            output_average: None,
             input_converter: None,
             input_buffer: vec![0.0; HOP],
             frame: [0.0; HOP],
@@ -1202,12 +1202,12 @@ impl Active {
                 self.fill = 0;
                 send(&audio)?;
                 if metering {
-                    let speech = self.speech_level.get_or_insert_with(SpeechLevel::new);
-                    if let Some(db) = speech.push(&audio) {
-                        meters.speech.store(db.to_bits(), Relaxed);
-                    }
-                } else if self.speech_level.take().is_some() {
-                    meters.speech.store(FLOOR_DB.to_bits(), Relaxed);
+                    let average = self.output_average.get_or_insert_with(OutputAverage::new);
+                    meters
+                        .average_output
+                        .store(average.push(&audio).to_bits(), Relaxed);
+                } else if self.output_average.take().is_some() {
+                    meters.average_output.store(FLOOR_DB.to_bits(), Relaxed);
                 }
                 if measure {
                     let _ = telemetry.push(levels);

@@ -531,7 +531,7 @@ impl NoiseTrim {
                 .as_ref()
                 .filter(|session| session.state == State::Running)
                 .map_or((FLOOR_DB, FLOOR_DB), |session| {
-                    (self.meter, session.speech_db())
+                    (self.meter, session.average_output_db())
                 });
             level_meter(
                 ui,
@@ -1216,7 +1216,7 @@ fn level_meter(
     let bar = Rect::from_min_size(row.min + vec2(0.0, 4.0), vec2(row.width(), 10.0));
     paint_level_meter(ui, bar, level_fraction(live), level_fraction(average));
     response.on_hover_ui(|ui| {
-        ui.label("The bar shows live output level. The line shows average speech level.");
+        ui.label("The bar shows live output level. The line averages the last 400 ms.");
         if let Some(stats) = dropouts
             && (stats.underruns > 0 || stats.input_samples > 0 || stats.output_samples > 0)
         {
