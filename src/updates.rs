@@ -408,7 +408,7 @@ fn download_assets(
 
 fn stage_download(update: &Update, prepared: &install::Prepared, download: File) -> Result<()> {
     if update.platform == Platform::Windows {
-        return stage_executable(prepared, download, b"MZ");
+        return stage_executable(prepared, download, b"MZ", None);
     }
     #[cfg(target_os = "linux")]
     {
@@ -451,6 +451,7 @@ fn stage_executable(
     prepared: &install::Prepared,
     mut source: impl Read,
     magic: &[u8],
+    expected_size: Option<u64>,
 ) -> Result<()> {
     let mut header = [0; 4];
     let prefix = &mut header[..magic.len()];
@@ -461,7 +462,7 @@ fn stage_executable(
         prefix == magic,
         "The release did not contain a compatible executable"
     );
-    prepared.stage(io::Cursor::new(prefix).chain(source))
+    prepared.stage(io::Cursor::new(prefix).chain(source), expected_size)
 }
 
 #[cfg(target_os = "linux")]
@@ -479,7 +480,8 @@ fn stage_linux_archive(prepared: &install::Prepared, download: File, asset: &str
                 entry.header().entry_type().is_file(),
                 "The archive executable is not a regular file"
             );
-            return stage_executable(prepared, entry, b"\x7fELF");
+            let size = entry.size();
+            return stage_executable(prepared, entry, b"\x7fELF", Some(size));
         }
     }
     anyhow::bail!("The Linux release did not contain bin/noisetrim")
@@ -738,5 +740,33 @@ mod tests {
             0o751
         );
         assert_eq!(fs::read_dir(prepared.directory()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refuses_an_incomplete_linux_executable() -> Result<()> {
+        use flate2::{Compression, write::GzEncoder};
+
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("noisetrim");
+        std::fs::write(&target, b"old executable")?;
+        let prepared = install::Prepared::new(target.clone())?;
+        let mut package = tempfile::tempfile()?;
+        let mut compressed = GzEncoder::new(&mut package, Compression::fast());
+        let mut header = tar::Header::new_gnu();
+        header.set_path("noisetrim-1-linux-x86_64/bin/noisetrim")?;
+        header.set_mode(0o755);
+        header.set_size(512);
+        header.set_cksum();
+        compressed.write_all(header.as_bytes())?;
+        compressed.write_all(b"\x7fELFpartial")?;
+        compressed.finish()?;
+        package.rewind()?;
+
+        let error =
+            stage_linux_archive(&prepared, package, "noisetrim-1-linux-x86_64.tar.gz").unwrap_err();
+        assert!(error.to_string().contains("incomplete"));
+        assert_eq!(std::fs::read(target)?, b"old executable");
+        Ok(())
     }
 }

@@ -56,10 +56,18 @@ impl Prepared {
         self.directory.path()
     }
 
-    pub(super) fn stage(&self, mut source: impl io::Read) -> Result<()> {
+    pub(super) fn stage(
+        &self,
+        mut source: impl io::Read,
+        expected_size: Option<u64>,
+    ) -> Result<()> {
         let path = self.directory().join(REPLACEMENT);
         let mut file = File::create_new(&path)?;
-        io::copy(&mut source, &mut file)?;
+        let copied = io::copy(&mut source, &mut file)?;
+        ensure!(
+            expected_size.is_none_or(|size| copied == size),
+            "The release executable was incomplete"
+        );
         #[cfg(unix)]
         file.set_permissions(fs::metadata(&self.target)?.permissions())?;
         file.flush()?;
