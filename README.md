@@ -62,9 +62,9 @@ If a selected audio device disconnects, NoiseTrim retries the same device in the
 | **Rumble filter** | Reduces low-frequency rumble with an adjustable cutoff. |
 | **Echo cancellation** | Reduces speaker audio that leaks into your mic. **Speaker device** defaults to the system playback device. |
 | **Noise reduction** | Reduces background noise at the selected strength. |
-| **Output gain** | Applies a fixed adjustment to the cleaned microphone signal. **Fit level** measures your voice once to set the gain. |
+| **Output gain** | Applies a fixed adjustment to the cleaned microphone signal. Use **−** and **+** for 1 dB steps or click the value to type it. |
 
-Switch each cleanup stage on or off independently. Echo cancellation starts **Off** in a fresh profile. With NoiseTrim off, choose the speakers you use for calls under **Speaker device**. To fit the volume, start audio in **On** or **Test**, set the target on the output meter, then click **Fit level** and speak normally for three seconds. The fitted gain is saved and can be edited. The output meter and processing graphs show levels from −60 to 0 dBFS. Quieter levels appear at the bottom of the scale.
+Switch each cleanup stage on or off independently. Echo cancellation starts **Off** in a fresh profile. With NoiseTrim off, choose the speakers you use for calls under **Speaker device**. In **On** or **Test**, the output meter fills with the live level. A slower white line shows the average speech level over the last three seconds. Speak normally and adjust **Output gain** while watching the line. The output meter and processing graphs show levels from −60 to 0 dBFS. Quieter levels appear at the bottom of the scale.
 
 ## Signal processing
 
@@ -87,7 +87,7 @@ flowchart TD
 1. **Rumble filter** applies a second-order Butterworth high-pass filter to the microphone signal with a 12 dB/octave roll-off. The default cutoff is 80 Hz and can be set from 40 to 200 Hz.
 2. **Echo cancellation** uses LocalVQE v1.4-AEC 2.7K to align the speaker reference and subtract the estimated echo before noise reduction. This stage processes mono audio at 16 kHz, so enabling it limits the microphone bandwidth to 8 kHz. NoiseTrim reads the selected speaker mix through WASAPI loopback on Windows and a PulseAudio-compatible sink monitor on Linux. It bypasses this stage in **Test** mode or when the reference is unavailable or points to NoiseTrim's own output. The reference stream follows capture and closes when the last listener stops. [LocalVQE](https://github.com/localai-org/LocalVQE)
 3. **Noise reduction** uses DPDFNet-2 at 48 kHz. A peak-limited boost brings quiet input toward −30 dBFS RMS, and NoiseTrim reverses that boost after the denoiser's delay. **Strength** sets the attenuation limit. At 0 dB, the signal bypasses enhancement. At the 100 dB default, the model runs at full strength. Intermediate values mix in a delay-aligned copy of the input. [DPDFNet on GitHub](https://github.com/ceva-ip/DPDFNet)
-4. **Output gain** ranges from **−24 to +24 dB** and defaults to **0 dB**. **Fit level** uses the louder parts of a three-second sample of the cleaned microphone to estimate speech RMS. It sets an integer gain for the selected target, which defaults to **−20 dBFS** and ranges from **−40 to −10 dBFS**. The fit allows for peaks in the sample, and the output stage protects against peaks above **−1 dBFS**.
+4. **Output gain** ranges from **−24 to +24 dB**, defaults to **0 dB**, and is saved between launches. The speech marker estimates active-speech RMS after gain and peak protection. The output stage protects against peaks above **−1 dBFS**.
 
 The DPDFNet-2 path has 50 ms of processing delay. Active echo cancellation adds 7.25 ms of processing delay, including resampling and buffering between 8 ms and 10 ms blocks. Output gain and peak protection run on the existing block and add no lookahead. Audio devices and playback buffering can add latency.
 

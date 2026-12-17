@@ -30,10 +30,7 @@ use serde::{Deserialize, Serialize};
 use playback_queue::{LateAudio, PlaybackQueue};
 
 use crate::{
-    dsp::{
-        FLOOR_DB, Frame, GainFit, GainFitResult, HOP, Levels, MAX_GAIN_TARGET_DBFS,
-        MIN_GAIN_TARGET_DBFS, Params, Pipeline, RATE, db_from_power,
-    },
+    dsp::{FLOOR_DB, Frame, HOP, Levels, Params, Pipeline, RATE, SpeechLevel, db_from_power},
     resample::{Converter, Drift},
 };
 
@@ -263,7 +260,6 @@ struct Controls {
     cutoff: AtomicU32,
     attenuation: AtomicI32,
     output_gain_db: AtomicI32,
-    fit_target_dbfs: AtomicI32,
 }
 
 impl Controls {
@@ -273,7 +269,6 @@ impl Controls {
             cutoff: AtomicU32::new(0),
             attenuation: AtomicI32::new(0),
             output_gain_db: AtomicI32::new(0),
-            fit_target_dbfs: AtomicI32::new(0),
         };
         controls.store(params);
         controls
@@ -300,7 +295,6 @@ impl Controls {
             cutoff: f32::from_bits(self.cutoff.load(Relaxed)),
             attenuation: self.attenuation.load(Relaxed),
             output_gain_db: self.output_gain_db.load(Relaxed),
-            ..Params::default()
         }
     }
 }
@@ -308,6 +302,7 @@ impl Controls {
 struct Meters {
     enabled: AtomicBool,
     output: AtomicU32,
+    speech: AtomicU32,
     echo_reference_ready: AtomicBool,
     underruns: AtomicU32,
     input_dropped: AtomicU32,
@@ -323,6 +318,7 @@ impl Meters {
         Self {
             enabled: AtomicBool::new(true),
             output: AtomicU32::new(FLOOR_DB.to_bits()),
+            speech: AtomicU32::new(FLOOR_DB.to_bits()),
             echo_reference_ready: AtomicBool::new(false),
             underruns: AtomicU32::new(0),
             input_dropped: AtomicU32::new(0),
@@ -332,6 +328,11 @@ impl Meters {
             playback_frames: AtomicU32::new(0),
             capture_frames: AtomicU32::new(0),
         }
+    }
+
+    fn clear_levels(&self) {
+        self.output.store(FLOOR_DB.to_bits(), Relaxed);
+        self.speech.store(FLOOR_DB.to_bits(), Relaxed);
     }
 }
 
@@ -348,7 +349,6 @@ pub struct Session {
     controls: Arc<Controls>,
     meters: Arc<Meters>,
     messages: Receiver<Message>,
-    gain_fit_result: Option<GainFitResult>,
     pub levels: Consumer<Levels>,
     pub state: State,
     pub error: Option<String>,
@@ -450,7 +450,6 @@ impl Session {
             controls,
             meters,
             messages,
-            gain_fit_result: None,
             levels,
             state: State::Starting,
             error: None,
@@ -478,10 +477,6 @@ impl Session {
                     self.error = Some(error);
                 }
                 Message::Failure(_) => {}
-                Message::GainFit(result) if !self.stop.load(Relaxed) => {
-                    self.gain_fit_result = Some(result);
-                }
-                Message::GainFit(_) => {}
             }
         }
     }
@@ -494,24 +489,13 @@ impl Session {
         f32::from_bits(self.meters.output.load(Relaxed))
     }
 
-    pub fn request_gain_fit(&self, target_dbfs: i32) -> bool {
-        if self.state != State::Running || self.stop.load(Relaxed) {
-            return false;
-        }
-        self.controls.fit_target_dbfs.store(
-            target_dbfs.clamp(MIN_GAIN_TARGET_DBFS, MAX_GAIN_TARGET_DBFS),
-            Relaxed,
-        );
-        true
-    }
-
-    pub fn take_gain_fit_result(&mut self) -> Option<GainFitResult> {
-        self.gain_fit_result.take()
+    pub fn speech_db(&self) -> f32 {
+        f32::from_bits(self.meters.speech.load(Relaxed))
     }
 
     pub fn set_metering(&self, enabled: bool) {
         if self.meters.enabled.swap(enabled, Relaxed) && !enabled {
-            self.meters.output.store(FLOOR_DB.to_bits(), Relaxed);
+            self.meters.clear_levels();
         }
     }
 
@@ -548,7 +532,6 @@ impl Drop for Session {
 enum Message {
     State(State),
     Failure(String),
-    GainFit(GainFitResult),
 }
 
 struct Worker {
@@ -611,7 +594,7 @@ impl Worker {
         if !can_reconnect(&error) {
             return Err(error);
         }
-        self.meters.output.store(FLOOR_DB.to_bits(), Relaxed);
+        self.meters.clear_levels();
         self.set_state(State::Reconnecting);
         let retry_at = Instant::now() + *delay;
         // A callback from a closing stream may have left an unpark token.
@@ -689,7 +672,7 @@ impl Worker {
                     State::Running
                 } else {
                     if active.take().is_some() {
-                        self.meters.output.store(FLOOR_DB.to_bits(), Relaxed);
+                        self.meters.clear_levels();
                     }
                     *retry_delay = FIRST_RETRY;
                     State::WaitingForListener
@@ -698,12 +681,7 @@ impl Worker {
                 check_at = now + interval;
             }
 
-            let fit_target_dbfs = self.controls.fit_target_dbfs.swap(0, Relaxed);
             if let Some(streams) = &mut active {
-                if fit_target_dbfs != 0 {
-                    streams.capture.gain_fit = Some(GainFit::new(fit_target_dbfs));
-                }
-                let mut fitted = None;
                 let processed = streams.check(&self.meters, now).and_then(|()| {
                     streams.echo.update(
                         params.echo_cancel && !matches!(routing, Routing::DefaultOutput),
@@ -716,7 +694,6 @@ impl Worker {
                         &self.meters,
                         &mut self.telemetry,
                         &mut streams.echo,
-                        &mut fitted,
                         |audio| streams.output.write(audio),
                     );
                     self.meters
@@ -724,9 +701,6 @@ impl Worker {
                         .store(streams.echo.ready(), Relaxed);
                     result
                 });
-                if let Some(result) = fitted {
-                    self.report(Message::GainFit(result));
-                }
                 match processed {
                     Ok(true) => {
                         *retry_delay = FIRST_RETRY;
@@ -1102,7 +1076,7 @@ struct Active {
     input: Consumer<f32>,
     errors: Receiver<anyhow::Error>,
     pipeline: Pipeline,
-    gain_fit: Option<GainFit>,
+    speech_level: Option<SpeechLevel>,
     input_converter: Option<Converter>,
     input_buffer: Vec<f32>,
     frame: Frame,
@@ -1142,7 +1116,7 @@ impl Active {
             input: capture_rx,
             errors,
             pipeline,
-            gain_fit: None,
+            speech_level: None,
             input_converter,
             input_buffer: vec![0.0; input_chunk],
             frame: [0.0; HOP],
@@ -1168,7 +1142,7 @@ impl Active {
             input: capture_rx,
             errors,
             pipeline,
-            gain_fit: None,
+            speech_level: None,
             input_converter: None,
             input_buffer: vec![0.0; HOP],
             frame: [0.0; HOP],
@@ -1184,7 +1158,6 @@ impl Active {
         meters: &Meters,
         telemetry: &mut Producer<Levels>,
         echo: &mut echo_reference::EchoReference,
-        fitted: &mut Option<GainFitResult>,
         mut send: impl FnMut(&Frame) -> Result<()>,
     ) -> Result<bool> {
         if let Ok(error) = self.errors.try_recv() {
@@ -1219,23 +1192,23 @@ impl Active {
             samples = &samples[take..];
             if self.fill == HOP {
                 self.hop_count = (self.hop_count + 1) % 5;
-                let measure = self.hop_count == 0 && meters.enabled.load(Relaxed);
-                let (audio, levels) = self.pipeline.process_frame(
-                    &self.frame,
-                    params,
-                    measure,
-                    |filtered| echo.process(filtered),
-                    |cleaned| {
-                        if let Some(result) =
-                            self.gain_fit.as_mut().and_then(|fit| fit.push(cleaned))
-                        {
-                            self.gain_fit = None;
-                            *fitted = Some(result);
-                        }
-                    },
-                )?;
+                let metering = meters.enabled.load(Relaxed);
+                let measure = self.hop_count == 0 && metering;
+                let (audio, levels) =
+                    self.pipeline
+                        .process_frame(&self.frame, params, measure, |filtered| {
+                            echo.process(filtered)
+                        })?;
                 self.fill = 0;
                 send(&audio)?;
+                if metering {
+                    let speech = self.speech_level.get_or_insert_with(SpeechLevel::new);
+                    if let Some(db) = speech.push(&audio) {
+                        meters.speech.store(db.to_bits(), Relaxed);
+                    }
+                } else if self.speech_level.take().is_some() {
+                    meters.speech.store(FLOOR_DB.to_bits(), Relaxed);
+                }
                 if measure {
                     let _ = telemetry.push(levels);
                 }

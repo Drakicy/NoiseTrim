@@ -12,10 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use noisetrim::{
     audio::{Devices, Dropouts, Listener, Route, Session, State},
-    dsp::{
-        FLOOR_DB, FULL_ATTENUATION_DB, GainFitResult, Levels, MAX_GAIN_TARGET_DBFS,
-        MAX_OUTPUT_GAIN_DB, MIN_GAIN_TARGET_DBFS, MIN_OUTPUT_GAIN_DB, Params,
-    },
+    dsp::{FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_OUTPUT_GAIN_DB, MIN_OUTPUT_GAIN_DB, Params},
 };
 
 use crate::{
@@ -128,13 +125,6 @@ enum Mode {
     Test,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OutputFit {
-    Idle,
-    Measuring,
-    Finished(GainFitResult),
-}
-
 pub struct NoiseTrim {
     icon: egui::TextureHandle,
     tray: Tray,
@@ -146,7 +136,6 @@ pub struct NoiseTrim {
     pending_start: bool,
     history: VecDeque<Levels>,
     meter: f32,
-    output_fit: OutputFit,
     startup_enabled: Option<bool>,
     startup_error: Option<String>,
     updates: Updates,
@@ -231,7 +220,6 @@ impl NoiseTrim {
             session: None,
             history: VecDeque::with_capacity(HISTORY),
             meter: FLOOR_DB,
-            output_fit: OutputFit::Idle,
             startup_enabled: None,
             startup_error: None,
             updates: Updates::default(),
@@ -307,7 +295,6 @@ impl NoiseTrim {
             return;
         }
         self.mode = mode;
-        self.output_fit = OutputFit::Idle;
         self.preferences.power_on = mode == Mode::On;
         self.pending_start = mode != Mode::Off;
         self.error = None;
@@ -358,27 +345,13 @@ impl NoiseTrim {
         }
     }
 
-    fn update_audio(&mut self, ctx: &egui::Context) -> bool {
+    fn update_audio(&mut self, ctx: &egui::Context) {
         let mut reconnected = false;
-        let mut fitted_gain = false;
         if let Some(session) = &mut self.session {
             let visible = !self.tray.hidden();
             session.set_metering(visible);
             let previous = session.state;
             session.update(self.preferences.params);
-            let result = session.take_gain_fit_result();
-            if self.output_fit == OutputFit::Measuring {
-                if session.state != State::Running {
-                    self.output_fit = OutputFit::Idle;
-                } else if let Some(result) = result {
-                    self.output_fit = OutputFit::Finished(result);
-                    if let GainFitResult::Fitted { gain_db, .. } = result {
-                        self.preferences.params.output_gain_db = gain_db;
-                        fitted_gain = true;
-                        ctx.request_repaint();
-                    }
-                }
-            }
             reconnected = previous == State::Reconnecting
                 && matches!(session.state, State::Running | State::WaitingForListener);
             while let Ok(levels) = session.levels.pop() {
@@ -418,7 +391,6 @@ impl NoiseTrim {
         if reconnected {
             self.refresh_devices();
         }
-        fitted_gain
     }
 
     fn body(&mut self, ui: &mut Ui) {
@@ -459,9 +431,7 @@ impl NoiseTrim {
                             self.controls(ui, section_gap);
                             self.app_settings(ui);
                         } else {
-                            ui.add_enabled_ui(self.output_fit != OutputFit::Measuring, |ui| {
-                                self.stages(ui, section_gap);
-                            });
+                            self.stages(ui, section_gap);
                         }
                     },
                 );
@@ -556,26 +526,20 @@ impl NoiseTrim {
         ui.add_enabled_ui(self.session.is_none(), |ui| self.routing(ui));
         ui.add_space(section_gap);
         card().show(ui, |ui| {
-            let running = self.state() == Some(State::Running);
-            let previous = self.preferences.params;
-            let fit = level_meter(
+            let (live, average) = self
+                .session
+                .as_ref()
+                .filter(|session| session.state == State::Running)
+                .map_or((FLOOR_DB, FLOOR_DB), |session| {
+                    (self.meter, session.speech_db())
+                });
+            level_meter(
                 ui,
-                self.meter,
-                running,
+                live,
+                average,
                 self.session.as_ref().map(Session::dropouts),
-                &mut self.preferences.params,
-                self.output_fit,
+                &mut self.preferences.params.output_gain_db,
             );
-            if previous != self.preferences.params {
-                self.output_fit = OutputFit::Idle;
-            }
-            if fit
-                && self.session.as_ref().is_some_and(|session| {
-                    session.request_gain_fit(self.preferences.params.gain_target_dbfs)
-                })
-            {
-                self.output_fit = OutputFit::Measuring;
-            }
         });
         ui.add_space(section_gap);
     }
@@ -1011,13 +975,9 @@ impl NoiseTrim {
                 if refresh.clicked() {
                     self.refresh_devices();
                 }
-                let reset = ui.add_enabled(
-                    self.output_fit != OutputFit::Measuring,
-                    Button::new("Reset processing").min_size(footer_size),
-                );
+                let reset = ui.add(Button::new("Reset processing").min_size(footer_size));
                 if reset.clicked() {
                     self.preferences.params = Params::default();
-                    self.output_fit = OutputFit::Idle;
                 }
                 refresh.rect.union(reset.rect)
             });
@@ -1028,14 +988,9 @@ impl NoiseTrim {
 }
 
 impl eframe::App for NoiseTrim {
-    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tray.update(ctx);
-        if self.update_audio(ctx)
-            && let Some(storage) = frame.storage_mut()
-        {
-            self.save(storage);
-            storage.flush();
-        }
+        self.update_audio(ctx);
         self.start_pending_session(ctx);
         self.updates.poll();
         if self.updates.status == Status::Restarting {
@@ -1068,7 +1023,6 @@ impl eframe::App for NoiseTrim {
         }
         let power_on = self.preferences.power_on;
         let gain_db = self.preferences.params.output_gain_db;
-        let target_dbfs = self.preferences.params.gain_target_dbfs;
         Frame::new()
             .fill(BG)
             .inner_margin(WINDOW_MARGIN)
@@ -1077,8 +1031,7 @@ impl eframe::App for NoiseTrim {
                 self.body(ui);
             });
         if (power_on != self.preferences.power_on
-            || gain_db != self.preferences.params.output_gain_db
-            || target_dbfs != self.preferences.params.gain_target_dbfs)
+            || gain_db != self.preferences.params.output_gain_db)
             && let Some(storage) = frame.storage_mut()
         {
             self.save(storage);
@@ -1217,136 +1170,66 @@ fn level_fraction(db: f32) -> f32 {
 
 fn level_meter(
     ui: &mut Ui,
-    db: f32,
-    running: bool,
+    live: f32,
+    average: f32,
     dropouts: Option<Dropouts>,
-    params: &mut Params,
-    fit: OutputFit,
-) -> bool {
-    let measuring = fit == OutputFit::Measuring;
-    let start_fit = control_row(ui, |ui| {
+    gain_db: &mut i32,
+) {
+    control_row(ui, |ui| {
         let label = ui.label(RichText::new("Output gain").size(STAGE_TITLE_SIZE).strong());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            editable(ui, |ui| {
-                ui.add_enabled_ui(!measuring, |ui| {
-                    ui.add_sized(
-                        vec2(PARAMETER_VALUE_WIDTH, CONTROL_ROW_HEIGHT),
-                        egui::DragValue::new(&mut params.output_gain_db)
-                            .range(MIN_OUTPUT_GAIN_DB..=MAX_OUTPUT_GAIN_DB)
-                            .suffix(" dB")
-                            .update_while_editing(false),
-                    )
-                    .labelled_by(label.id)
-                    .on_hover_text("Fixed gain after noise reduction. Click to type a value.");
-                });
-            });
-            let button = if measuring { "Speak now" } else { "Fit level" };
-            let help = if running {
-                "Speak normally for three seconds to set the gain once from the target below."
-            } else {
-                "Start audio in On or Test to fit the level."
-            };
-            let fit_button = ui
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let button_size = vec2(30.0, CONTROL_ROW_HEIGHT);
+            let increase = ui
                 .add_enabled(
-                    running && !measuring,
-                    Button::new(button).min_size(vec2(PARAMETER_VALUE_WIDTH, CONTROL_ROW_HEIGHT)),
+                    *gain_db < MAX_OUTPUT_GAIN_DB,
+                    Button::new("+").min_size(button_size),
                 )
-                .on_hover_text(help)
-                .on_disabled_hover_text(help);
-            match fit {
-                OutputFit::Finished(GainFitResult::Fitted { limited: false, .. }) => {
-                    ui.label(RichText::new("Fitted").color(OUT).size(12.0));
-                }
-                OutputFit::Finished(GainFitResult::Fitted { limited: true, .. }) => {
-                    ui.label(RichText::new("Limited").color(WARNING).size(12.0))
-                        .on_hover_text("The gain range or peak ceiling limited the fit.");
-                }
-                OutputFit::Finished(GainFitResult::TooQuiet) => {
-                    ui.label(RichText::new("Too quiet").color(WARNING).size(12.0))
-                        .on_hover_text("Speak normally and try the fit again.");
-                }
-                _ => {}
-            }
-            fit_button.clicked()
-        })
-        .inner
-    });
-    control_row(ui, |ui| {
-        let width = parameter_track_width(ui);
-        let target_range = MIN_GAIN_TARGET_DBFS..=MAX_GAIN_TARGET_DBFS;
-        let target = &mut params.gain_target_dbfs;
-        // Use the slider's input and keyboard handling with a custom meter and marker.
-        let track = ui
-            .scope(|ui| {
-                ui.spacing_mut().slider_width = width;
-                ui.set_opacity(0.0);
-                ui.add_enabled(
-                    !measuring,
-                    egui::Slider::from_get_set(f64::from(DISPLAY_FLOOR_DB)..=0.0, |value| {
-                        if let Some(value) = value {
-                            *target = (value.round() as i32)
-                                .clamp(MIN_GAIN_TARGET_DBFS, MAX_GAIN_TARGET_DBFS);
-                        }
-                        f64::from(*target)
-                    })
-                    .step_by(1.0)
-                    .smart_aim(false)
-                    .show_value(false)
-                    .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.0 }),
-                )
-            })
-            .inner;
-        let field = editable(ui, |ui| {
-            ui.add_enabled_ui(!measuring, |ui| {
+                .on_hover_text("Increase output gain by 1 dB")
+                .clicked();
+            editable(ui, |ui| {
                 ui.add_sized(
                     vec2(PARAMETER_VALUE_WIDTH, CONTROL_ROW_HEIGHT),
-                    egui::DragValue::new(target)
-                        .range(target_range)
-                        .suffix(" dBFS")
+                    egui::DragValue::new(gain_db)
+                        .range(MIN_OUTPUT_GAIN_DB..=MAX_OUTPUT_GAIN_DB)
+                        .suffix(" dB")
                         .update_while_editing(false),
                 )
-                .on_hover_text("Target level for Fit level. Click to type a value.")
-            })
-            .inner
-        });
-        field.widget_info(|| {
-            let mut info = WidgetInfo::drag_value(ui.is_enabled(), f64::from(*target));
-            info.label = Some("Target level".to_owned());
-            info
-        });
-        track.widget_info(|| {
-            WidgetInfo::slider(ui.is_enabled(), f64::from(*target), "Target level")
-        });
-        let marker_color = if track.hovered() || track.has_focus() || field.has_focus() {
-            TEXT
-        } else if measuring {
-            IN
-        } else {
-            MUTED
-        };
-        let level = if running { level_fraction(db) } else { 0.0 };
-        let bar = Rect::from_center_size(
-            pos2(track.rect.center().x, field.rect.center().y),
-            vec2(track.rect.width(), 10.0),
-        );
-        paint_level_meter(ui, bar, level, *target, marker_color);
-        track.on_hover_ui(|ui| {
-            ui.label("Live output level. Drag the marker to set the target for Fit level.");
-            if let Some(stats) = dropouts
-                && (stats.underruns > 0 || stats.input_samples > 0 || stats.output_samples > 0)
-            {
-                ui.label(format!(
-                    "Audio dropouts {}  ·  Dropped samples {}",
-                    stats.underruns,
-                    u64::from(stats.input_samples) + u64::from(stats.output_samples),
-                ));
-            }
+                .labelled_by(label.id)
+                .on_hover_text("Fixed gain after noise reduction. Click to type a value.");
+            });
+            let decrease = ui
+                .add_enabled(
+                    *gain_db > MIN_OUTPUT_GAIN_DB,
+                    Button::new("−").min_size(button_size),
+                )
+                .on_hover_text("Decrease output gain by 1 dB")
+                .clicked();
+            let step = i32::from(increase) - i32::from(decrease);
+            *gain_db = (*gain_db + step).clamp(MIN_OUTPUT_GAIN_DB, MAX_OUTPUT_GAIN_DB);
         });
     });
-    start_fit
+    let (row, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), CONTROL_ROW_HEIGHT),
+        Sense::hover(),
+    );
+    let bar = Rect::from_min_size(row.min + vec2(0.0, 4.0), vec2(row.width(), 10.0));
+    paint_level_meter(ui, bar, level_fraction(live), level_fraction(average));
+    response.on_hover_ui(|ui| {
+        ui.label("The bar shows live output level. The line shows average speech level.");
+        if let Some(stats) = dropouts
+            && (stats.underruns > 0 || stats.input_samples > 0 || stats.output_samples > 0)
+        {
+            ui.label(format!(
+                "Audio dropouts {}  ·  Dropped samples {}",
+                stats.underruns,
+                u64::from(stats.input_samples) + u64::from(stats.output_samples),
+            ));
+        }
+    });
 }
 
-fn paint_level_meter(ui: &Ui, bar: Rect, level: f32, target: i32, marker_color: Color32) {
+fn paint_level_meter(ui: &Ui, bar: Rect, level: f32, average: f32) {
     let painter = ui.painter();
     painter.rect_filled(bar, 3, GRID);
     if level > 0.0 {
@@ -1364,13 +1247,13 @@ fn paint_level_meter(ui: &Ui, bar: Rect, level: f32, target: i32, marker_color: 
             painter.with_clip_rect(warning).rect_filled(bar, 3, WARNING);
         }
     }
-    let marker = bar.left() + level_fraction(target as f32) * bar.width();
+    let marker = bar.left() + average * bar.width();
     painter.line_segment(
         [
             pos2(marker, bar.top() - 2.0),
             pos2(marker, bar.bottom() + 2.0),
         ],
-        Stroke::new(2.0, marker_color),
+        Stroke::new(2.0, TEXT),
     );
     for (db, label) in DBFS_TICKS {
         let fraction = level_fraction(db);
@@ -1598,21 +1481,16 @@ mod tests {
     }
 
     #[test]
-    fn fixed_gain_and_fit_target_round_trip() {
-        let preferences = Preferences {
-            input: Some("microphone".into()),
-            params: Params {
-                output_gain_db: -7,
-                gain_target_dbfs: -29,
-                ..Params::default()
-            },
-            ..Preferences::default()
-        };
-        let mut storage = TestStorage::default();
+    fn fixed_gain_survives_removal_of_the_fit_target() {
+        let legacy =
+            r#"(input:Some("microphone"),params:(output_gain_db:-7,gain_target_dbfs:-29))"#;
+        let mut storage = TestStorage(Some(legacy.into()));
+        let preferences: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
+        assert_eq!(preferences.params.output_gain_db, -7);
         eframe::set_value(&mut storage, SETTINGS_KEY, &preferences);
+        assert!(!storage.0.as_ref().unwrap().contains("gain_target_dbfs"));
         let restored: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
         assert_eq!(restored.params.output_gain_db, -7);
-        assert_eq!(restored.params.gain_target_dbfs, -29);
     }
 
     #[test]
@@ -1622,7 +1500,6 @@ mod tests {
             let mut storage = TestStorage(Some(legacy.replace("NOISE_MODE", field)));
             let mut old: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
             assert_eq!(old.params.attenuation, 19);
-            assert_eq!(old.params.gain_target_dbfs, -20);
             assert!(!old.params.denoise && !old.params.echo_cancel);
             assert_eq!(old.params.output_gain_db, -5);
             assert!(!old.automatic_update_checks);
@@ -1636,7 +1513,6 @@ mod tests {
             old.params.echo_cancel = true;
             old.speaker = Some("speakers".into());
             old.params.output_gain_db = 6;
-            old.params.gain_target_dbfs = -23;
             old.set_listener_for_output(
                 "detected-output",
                 Listener::Device("detected-recording".into()),
@@ -1645,7 +1521,6 @@ mod tests {
             assert!(!storage.0.as_ref().unwrap().contains("noise_mode"));
             let current: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
             assert_eq!(current.params.attenuation, 19);
-            assert_eq!(current.params.gain_target_dbfs, -23);
             assert_eq!(current.speaker.as_deref(), Some("speakers"));
             assert!(current.params.echo_cancel);
             assert_eq!(current.params.output_gain_db, 6);
@@ -1659,18 +1534,6 @@ mod tests {
                 current.listeners.get("playback").map(String::as_str),
                 Some("recorder")
             );
-            let capped = Params {
-                gain_target_dbfs: -150,
-                ..current.params
-            }
-            .sanitized();
-            assert_eq!(capped.gain_target_dbfs, -40);
-            let capped = Params {
-                gain_target_dbfs: 0,
-                ..current.params
-            }
-            .sanitized();
-            assert_eq!(capped.gain_target_dbfs, -10);
         }
     }
 

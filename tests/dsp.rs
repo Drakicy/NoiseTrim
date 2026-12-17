@@ -1,8 +1,7 @@
 use std::{f32::consts::TAU, io::Cursor, time::Instant};
 
 use noisetrim::dsp::{
-    DELAY_SAMPLES, Frame, GainFit, GainFitResult, HOP, Params, Pipeline, RATE,
-    butterworth::HighPass, rms,
+    DELAY_SAMPLES, Frame, HOP, Params, Pipeline, RATE, butterworth::HighPass, rms,
 };
 
 fn tone(hop: usize, hz: f32, amplitude: f32) -> Frame {
@@ -238,31 +237,13 @@ fn full_chain_retains_speech_and_removes_noise_during_pauses() {
 }
 
 #[test]
-fn level_fit_sets_a_fixed_gain_with_peak_protection() {
+fn manual_output_gain_preserves_peak_protection() {
     let bypass = Params {
         high_pass: false,
         denoise: false,
         ..Params::default()
     };
-    let clip = speech();
-    let frames = &clip[..3 * RATE];
-    for (input_db, expected_sign) in [(-34.0, 1), (-12.0, -1)] {
-        let scale = 10.0_f32.powf((input_db - rms(frames)) / 20.0);
-        let mut fit = GainFit::new(-20);
-        let result = frames
-            .as_chunks::<HOP>()
-            .0
-            .iter()
-            .find_map(|frame| fit.push(&frame.map(|sample| sample * scale)));
-        let Some(GainFitResult::Fitted {
-            gain_db,
-            limited: false,
-        }) = result
-        else {
-            panic!("fit was {result:?}");
-        };
-        assert_eq!(gain_db.signum(), expected_sign);
-
+    for gain_db in [-8, 12] {
         let params = Params {
             output_gain_db: gain_db,
             ..bypass

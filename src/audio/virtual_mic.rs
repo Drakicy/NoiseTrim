@@ -512,7 +512,7 @@ mod tests {
     use super::*;
     use crate::{
         audio::{Route, Session, State, find_device},
-        dsp::{GainFitResult, Params},
+        dsp::{FLOOR_DB, Params},
     };
 
     fn wait_for(mut condition: impl FnMut() -> Result<bool>) -> Result<()> {
@@ -740,33 +740,15 @@ mod tests {
                 && session.levels.pop().is_ok())
         })
         .context("Change output gain while local playback is running")?;
-        ensure!(
-            session.request_gain_fit(-35),
-            "Could not start fitting output gain"
-        );
-        let mut fitted_gain = None;
         wait_for(|| {
             session.update(with_gain);
             ensure!(
                 session.state == State::Running,
-                "Test playback stopped during fitting"
+                "Test playback stopped during metering"
             );
-            fitted_gain = session.take_gain_fit_result();
-            Ok(fitted_gain.is_some())
+            Ok(session.speech_db() > -60.0)
         })
-        .context("Measure the speech fixture through local playback")?;
-        let Some(GainFitResult::Fitted { gain_db, .. }) = fitted_gain else {
-            bail!("The speech fixture did not produce a gain: {fitted_gain:?}");
-        };
-        ensure!(
-            gain_db < 0,
-            "Expected the fit to attenuate speech, got {gain_db} dB"
-        );
-        let fitted = Params {
-            output_gain_db: gain_db,
-            ..with_gain
-        };
-        session.update(fitted);
+        .context("Display the average speech level through local playback")?;
         let sources: Vec<SourceInfo> = server.list(Command::GetSourceInfoList)?;
         ensure!(
             sources
@@ -779,13 +761,13 @@ mod tests {
         while session.levels.pop().is_ok() {}
         thread::sleep(POLL_INTERVAL);
         ensure!(
-            session.levels.pop().is_err(),
+            session.levels.pop().is_err() && session.speech_db() == FLOOR_DB,
             "Metering continued while hidden"
         );
         ensure!(capture_count()? == 1 && playback_count()? == 1);
         session.stop();
         wait_for(|| {
-            session.update(fitted);
+            session.update(with_gain);
             Ok(session.is_finished() && capture_count()? == 0 && playback_count()? == 0)
         })?;
         Ok(())
