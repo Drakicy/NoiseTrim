@@ -1,7 +1,9 @@
 use crate::dsp::{Frame, HOP};
 
-// Unity-gain low-pass FIR for the 3:1 sample-rate change. Its 30-sample
-// group delay applies on the 48 kHz side for both directions.
+// Group delay on the 48 kHz side of the FIR, in either direction.
+pub(super) const FILTER_DELAY: usize = (FILTER.len() - 1) / 2;
+
+// Unity-gain low-pass FIR for the 3:1 sample-rate change.
 const FILTER: [f32; 61] = [
     0.0,
     -5.075_758e-4,

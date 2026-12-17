@@ -118,7 +118,7 @@ struct Delay {
 
 impl Delay {
     fn new(samples: usize) -> Self {
-        assert!(samples >= HOP);
+        assert!(samples > 0);
         Self {
             samples: vec![0.0; samples],
             next: 0,
@@ -126,11 +126,17 @@ impl Delay {
     }
 
     fn push(&mut self, mut input: Frame) -> Frame {
-        let first = HOP.min(self.samples.len() - self.next);
+        let delay = self.samples.len();
+        if delay < HOP {
+            input.rotate_right(delay);
+            input[..delay].swap_with_slice(&mut self.samples);
+            return input;
+        }
+        let first = HOP.min(delay - self.next);
         let (head, tail) = input.split_at_mut(first);
         head.swap_with_slice(&mut self.samples[self.next..self.next + first]);
         tail.swap_with_slice(&mut self.samples[..tail.len()]);
-        self.next = (self.next + HOP) % self.samples.len();
+        self.next = (self.next + HOP) % delay;
         input
     }
 }

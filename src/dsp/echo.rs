@@ -5,14 +5,15 @@ use std::{collections::VecDeque, ffi::c_void, ptr::NonNull};
 
 use anyhow::{Context, Result, ensure};
 
-use self::resample::{Downsample, Upsample};
-use super::{Frame, HOP};
+use self::resample::{Downsample, FILTER_DELAY, Upsample};
+use super::{Delay, Frame, HOP};
 
 const BLOCK: usize = 128;
 const MODEL_INPUT: usize = HOP / 3;
 // The 160-sample capture chunks and 128-sample model blocks leave remainders
 // that are multiples of 32. Reserve the largest remainder at 48 kHz.
 const QUEUE_DELAY: usize = (BLOCK - 32) * 3;
+const MIC_DELAY: usize = QUEUE_DELAY + 2 * FILTER_DELAY;
 
 unsafe extern "C" {
     fn noisetrim_localvqe_create() -> *mut c_void;
@@ -71,24 +72,26 @@ pub(crate) struct EchoCancellation {
     model: Model,
     microphone: Downsample,
     speaker: Downsample,
-    output: Upsample,
+    echo: Upsample,
+    dry: Delay,
     microphone_queue: VecDeque<f32>,
     speaker_queue: VecDeque<f32>,
-    output_queue: VecDeque<f32>,
+    echo_queue: VecDeque<f32>,
 }
 
 impl EchoCancellation {
     pub(crate) fn new() -> Result<Self> {
-        let mut output_queue = VecDeque::with_capacity(HOP + QUEUE_DELAY);
-        output_queue.resize(QUEUE_DELAY, 0.0);
+        let mut echo_queue = VecDeque::with_capacity(HOP + QUEUE_DELAY);
+        echo_queue.resize(QUEUE_DELAY, 0.0);
         Ok(Self {
             model: Model::new()?,
             microphone: Downsample::default(),
             speaker: Downsample::default(),
-            output: Upsample::default(),
+            echo: Upsample::default(),
+            dry: Delay::new(MIC_DELAY),
             microphone_queue: VecDeque::with_capacity(BLOCK + MODEL_INPUT),
             speaker_queue: VecDeque::with_capacity(BLOCK + MODEL_INPUT),
-            output_queue,
+            echo_queue,
         })
     }
 
@@ -107,17 +110,19 @@ impl EchoCancellation {
             for (dst, sample) in speaker.iter_mut().zip(self.speaker_queue.drain(..BLOCK)) {
                 *dst = sample;
             }
-            let next = self.model.process(&microphone, &speaker)?;
-            self.output
-                .run(&next, |sample| self.output_queue.push_back(sample));
+            let residual = self.model.process(&microphone, &speaker)?;
+            // Recover the echo estimate from the model's 16 kHz residual.
+            let echo: [f32; BLOCK] = std::array::from_fn(|i| microphone[i] - residual[i]);
+            self.echo
+                .run(&echo, |sample| self.echo_queue.push_back(sample));
         }
         ensure!(
-            self.output_queue.len() >= HOP,
+            self.echo_queue.len() >= HOP,
             "LocalVQE output frame underflow"
         );
-        let mut output = [0.0; HOP];
-        for (dst, sample) in output.iter_mut().zip(self.output_queue.drain(..HOP)) {
-            *dst = sample;
+        let mut output = self.dry.push(*mic);
+        for (sample, echo) in output.iter_mut().zip(self.echo_queue.drain(..HOP)) {
+            *sample -= echo;
         }
         Ok(output)
     }
@@ -125,29 +130,24 @@ impl EchoCancellation {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::{f64::consts::TAU, io::Cursor};
 
     use super::*;
     use crate::dsp::RATE;
 
     #[test]
-    fn keeps_fixed_latency_across_the_capture_and_model_cadences() {
+    fn silent_reference_preserves_full_band_at_fixed_latency() {
+        let microphone: Vec<_> = (0..16 * HOP)
+            .map(|i| (0.25 * (TAU * 10_000.0 * i as f64 / RATE as f64).sin()) as f32)
+            .collect();
         let mut aec = EchoCancellation::new().unwrap();
         let mut output = Vec::new();
-        for hop in 0..16 {
-            let mut microphone = [0.0; HOP];
-            if hop == 1 {
-                microphone[0] = 0.5;
-            }
-            output.extend(aec.process(&[0.0; HOP], &microphone).unwrap());
+        for frame in microphone.as_chunks::<HOP>().0 {
+            output.extend(aec.process(&[0.0; HOP], frame).unwrap());
         }
-        let peak = output
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
-            .unwrap()
-            .0;
-        assert_eq!(peak - HOP, 348);
+        let delay = 348;
+        assert_eq!(output[..delay], [0.0; 348]);
+        assert_eq!(output[delay..], microphone[..microphone.len() - delay]);
     }
 
     fn power(samples: &[f32]) -> f64 {
@@ -188,6 +188,15 @@ mod tests {
                     .map_or(0.0, |j| local[j % local.len()])
             })
             .collect();
+        let treble: Vec<_> = (0..len)
+            .map(|i| {
+                if i < 6 * RATE {
+                    0.0
+                } else {
+                    (0.015 * (TAU * 10_000.0 * i as f64 / RATE as f64).sin()) as f32
+                }
+            })
+            .collect();
         let mut capture = Vec::with_capacity(len);
         let mut output = Vec::with_capacity(len);
         for (hop, far) in reference.as_chunks::<HOP>().0.iter().enumerate() {
@@ -195,28 +204,32 @@ mod tests {
                 let i = hop * HOP + i;
                 let echo = i.checked_sub(2016).map_or(0.0, |j| reference[j] * 0.28)
                     + i.checked_sub(2736).map_or(0.0, |j| reference[j] * 0.1);
-                voice[i] + echo
+                voice[i] + treble[i] + echo
             });
             capture.extend(microphone);
             output.extend(aec.process(far, &microphone).unwrap());
         }
-        let delay = 348;
+        let delay = MIC_DELAY;
         let echo_loss = 10.0
             * (power(&capture[4 * RATE..6 * RATE])
                 / power(&output[4 * RATE + delay..6 * RATE + delay]))
             .log10();
-        let local = &voice[7 * RATE..10 * RATE];
         let cleaned = &output[7 * RATE + delay..10 * RATE + delay];
-        let projection: f64 = local
-            .iter()
-            .zip(cleaned)
-            .map(|(&dry, &wet)| f64::from(dry) * f64::from(wet))
-            .sum();
-        let voice_gain = 20.0 * (projection / power(local)).abs().log10();
+        let projected_gain = |original: &[f32]| {
+            let projection: f64 = original
+                .iter()
+                .zip(cleaned)
+                .map(|(&dry, &wet)| f64::from(dry) * f64::from(wet))
+                .sum();
+            20.0 * (projection / power(original)).abs().log10()
+        };
+        let voice_gain = projected_gain(&voice[7 * RATE..10 * RATE]);
+        let treble_gain = projected_gain(&treble[7 * RATE..10 * RATE]);
         eprintln!(
-            "LocalVQE 2.7K: {echo_loss:.1} dB echo reduction and {voice_gain:+.1} dB local speech gain"
+            "LocalVQE 2.7K: {echo_loss:.1} dB echo reduction, {voice_gain:+.2} dB speech gain, {treble_gain:+.2} dB at 10 kHz"
         );
         assert!(echo_loss > 8.0);
         assert!(voice_gain > -3.0);
+        assert!(treble_gain.abs() < 0.1);
     }
 }
