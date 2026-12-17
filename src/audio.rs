@@ -11,7 +11,7 @@ mod wasapi;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use playback_queue::{LateAudio, PlaybackQueue};
 
 use crate::{
-    dsp::{FLOOR_DB, Frame, HOP, Levels, Params, Pipeline, RATE, db_from_power},
+    dsp::{AutoLevelGain, FLOOR_DB, Frame, HOP, Levels, Params, Pipeline, RATE, db_from_power},
     resample::{Converter, Drift},
 };
 
@@ -305,6 +305,7 @@ impl Controls {
 struct Meters {
     enabled: AtomicBool,
     output: AtomicU32,
+    auto_level_gain: AtomicU64,
     echo_reference_ready: AtomicBool,
     underruns: AtomicU32,
     input_dropped: AtomicU32,
@@ -320,6 +321,7 @@ impl Meters {
         Self {
             enabled: AtomicBool::new(true),
             output: AtomicU32::new(FLOOR_DB.to_bits()),
+            auto_level_gain: AtomicU64::new(0),
             echo_reference_ready: AtomicBool::new(false),
             underruns: AtomicU32::new(0),
             input_dropped: AtomicU32::new(0),
@@ -329,6 +331,21 @@ impl Meters {
             playback_frames: AtomicU32::new(0),
             capture_frames: AtomicU32::new(0),
         }
+    }
+
+    fn store_auto_level_gain(&self, gain: AutoLevelGain) {
+        // Publish the target and its measured boost together.
+        let packed =
+            (u64::from(gain.target_dbfs as u32) << 32) | u64::from(gain.boost_db.to_bits());
+        self.auto_level_gain.store(packed, Relaxed);
+    }
+
+    fn auto_level_gain(&self) -> Option<AutoLevelGain> {
+        let packed = self.auto_level_gain.load(Relaxed);
+        (packed != 0).then(|| AutoLevelGain {
+            target_dbfs: (packed >> 32) as i32,
+            boost_db: f32::from_bits(packed as u32),
+        })
     }
 }
 
@@ -385,17 +402,7 @@ impl Session {
         params: Params,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        if let Listener::Device(listener) = &listener {
-            ensure!(
-                *listener != input,
-                "Choose a listener device different from the microphone"
-            );
-            ensure!(
-                matches!(route, Route::Hardware(_)),
-                "Choose a playback device for this listener"
-            );
-        }
-        Self::launch(input, Some(route), listener, speaker, params, wake_ui)
+        Self::start_with_saved_gain(input, Some(route), listener, speaker, params, None, wake_ui)
     }
 
     pub fn start_listening(
@@ -403,20 +410,42 @@ impl Session {
         params: Params,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        Self::launch(input, None, Listener::Continuous, None, params, wake_ui)
+        Self::start_with_saved_gain(
+            input,
+            None,
+            Listener::Continuous,
+            None,
+            params,
+            None,
+            wake_ui,
+        )
     }
 
-    fn launch(
+    pub fn start_with_saved_gain(
         input: String,
         route: Option<Route>,
         listener: Listener,
         speaker: Option<String>,
         params: Params,
+        saved_gain: Option<AutoLevelGain>,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
+        if let Listener::Device(listener) = &listener {
+            ensure!(
+                *listener != input,
+                "Choose a listener device different from the microphone"
+            );
+            ensure!(
+                matches!(route, Some(Route::Hardware(_))),
+                "Choose a playback device for this listener"
+            );
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let controls = Arc::new(Controls::new(params));
         let meters = Arc::new(Meters::new());
+        if let Some(gain) = saved_gain {
+            meters.store_auto_level_gain(gain);
+        }
         let (notify, messages) = mpsc::channel();
         let (telemetry, levels) = RingBuffer::new(120);
         let worker = Worker {
@@ -483,6 +512,10 @@ impl Session {
 
     pub fn output_db(&self) -> f32 {
         f32::from_bits(self.meters.output.load(Relaxed))
+    }
+
+    pub fn auto_level_gain(&self) -> Option<AutoLevelGain> {
+        self.meters.auto_level_gain()
     }
 
     pub fn set_metering(&self, enabled: bool) {
@@ -720,10 +753,11 @@ impl Worker {
 
     fn open_streams(&self, input: &str, routing: &Routing, template: &Pipeline) -> Result<Streams> {
         let input = device(input, true).context("Find the selected microphone")?;
+        let mut pipeline = template.clone();
+        pipeline.restore_auto_level_gain(self.meters.auto_level_gain());
         let echo = echo_reference::EchoReference::default();
         #[cfg(native_pipewire)]
         if let Routing::Native(source) = routing {
-            let pipeline = template.clone();
             let output = Output::open_native(source, self.meters.clone());
             let capture = Active::new_native(source, &input.id()?, pipeline, self.meters.clone())?;
             return Ok(Streams {
@@ -739,7 +773,7 @@ impl Worker {
         #[cfg(target_os = "linux")]
         let pulse = virtual_mic::StreamDevices::new(&input.id()?, &destination.id()?)?;
         let output = Output::open(destination, self.meters.clone())?;
-        let capture = Active::new(input, template.clone(), self.meters.clone())?;
+        let capture = Active::new(input, pipeline, self.meters.clone())?;
         Ok(Streams {
             capture,
             output,
@@ -1187,6 +1221,12 @@ impl Active {
                         .process_frame(&self.frame, params, measure, |filtered| {
                             echo.process(filtered)
                         })?;
+                if self.hop_count == 0
+                    && params.auto_gain
+                    && let Some(gain) = self.pipeline.auto_level_gain()
+                {
+                    meters.store_auto_level_gain(gain);
+                }
                 self.fill = 0;
                 send(&audio)?;
                 if measure {

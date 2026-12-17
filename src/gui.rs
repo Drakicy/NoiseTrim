@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use noisetrim::{
     audio::{Devices, Dropouts, Listener, Route, Session, State},
     dsp::{
-        FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_GAIN_TARGET_DBFS, MIN_GAIN_TARGET_DBFS, Params,
+        AutoLevelGain, FLOOR_DB, FULL_ATTENUATION_DB, Levels, MAX_GAIN_TARGET_DBFS,
+        MIN_GAIN_TARGET_DBFS, Params,
     },
 };
 
@@ -78,6 +79,12 @@ const DBFS_TICKS: [(f32, &str); 7] = [
 const SETTINGS_KEY: &str = "mic-cleaner-preferences";
 
 #[derive(Serialize, Deserialize)]
+struct SavedAutoLevel {
+    input: String,
+    gain: AutoLevelGain,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
     input: Option<String>,
@@ -85,11 +92,29 @@ struct Preferences {
     speaker: Option<String>,
     listeners: BTreeMap<String, String>,
     params: Params,
+    auto_level_gain: Option<SavedAutoLevel>,
     power_on: bool,
     automatic_update_checks: bool,
 }
 
 impl Preferences {
+    fn saved_auto_level(&self, input: &str) -> Option<AutoLevelGain> {
+        let saved = self.auto_level_gain.as_ref()?;
+        (saved.input == input && saved.gain.target_dbfs == self.params.gain_target_dbfs)
+            .then_some(saved.gain)
+    }
+
+    fn remember_auto_level(&mut self, gain: Option<AutoLevelGain>) {
+        if let (Some(input), Some(gain)) = (&self.input, gain)
+            && gain.target_dbfs == self.params.gain_target_dbfs
+        {
+            self.auto_level_gain = Some(SavedAutoLevel {
+                input: input.clone(),
+                gain,
+            });
+        }
+    }
+
     fn listener_for_output(&self, output: &str) -> Listener {
         if let Some(recording) = self.listeners.get(output) {
             return Listener::Device(recording.clone());
@@ -114,6 +139,7 @@ impl Default for Preferences {
             speaker: None,
             listeners: BTreeMap::new(),
             params: Params::default(),
+            auto_level_gain: None,
             power_on: false,
             automatic_update_checks: true,
         }
@@ -314,25 +340,30 @@ impl NoiseTrim {
         };
         let ctx = ctx.clone();
         let wake = move || ctx.request_repaint();
-        let params = self.preferences.params;
-        let result = match (self.mode, &self.preferences.route) {
+        let (route, listener, speaker) = match (self.mode, &self.preferences.route) {
             (Mode::On, Some(route)) => {
                 let listener = match route {
                     Route::Hardware(output) => self.preferences.listener_for_output(output),
                     Route::VirtualMic => Listener::Continuous,
                 };
-                Session::start_with_speaker(
-                    input.clone(),
-                    route.clone(),
+                (
+                    Some(route.clone()),
                     listener,
                     self.preferences.speaker.clone(),
-                    params,
-                    wake,
                 )
             }
-            (Mode::Test, _) => Session::start_listening(input.clone(), params, wake),
+            (Mode::Test, _) => (None, Listener::Continuous, None),
             _ => return,
         };
+        let result = Session::start_with_saved_gain(
+            input.clone(),
+            route,
+            listener,
+            speaker,
+            self.preferences.params,
+            self.preferences.saved_auto_level(input),
+            wake,
+        );
         self.pending_start = false;
         self.history.clear();
         self.meter = FLOOR_DB;
@@ -372,6 +403,8 @@ impl NoiseTrim {
                 if let Some(error) = session.error.take() {
                     self.error = Some(error);
                 }
+                self.preferences
+                    .remember_auto_level(session.auto_level_gain());
                 self.session = None;
                 self.history.clear();
                 self.meter = FLOOR_DB;
@@ -1029,6 +1062,10 @@ impl eframe::App for NoiseTrim {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if let Some(session) = &self.session {
+            self.preferences
+                .remember_auto_level(session.auto_level_gain());
+        }
         eframe::set_value(storage, SETTINGS_KEY, &self.preferences);
     }
 }
@@ -1479,24 +1516,46 @@ fn graph(ui: &mut Ui, history: &VecDeque<Levels>, stage: usize, height: f32) {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct TestStorage(Option<String>);
+
+    impl eframe::Storage for TestStorage {
+        fn get_string(&self, _: &str) -> Option<String> {
+            self.0.clone()
+        }
+        fn set_string(&mut self, _: &str, value: String) {
+            self.0 = Some(value);
+        }
+        fn remove_string(&mut self, _: &str) {
+            self.0 = None;
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn saved_auto_level_matches_the_microphone_and_target() {
+        let mut preferences = Preferences {
+            input: Some("microphone".into()),
+            ..Preferences::default()
+        };
+        preferences.remember_auto_level(Some(AutoLevelGain {
+            target_dbfs: -20,
+            boost_db: 7.5,
+        }));
+        let mut storage = TestStorage::default();
+        eframe::set_value(&mut storage, SETTINGS_KEY, &preferences);
+        let mut restored: Preferences = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
+        assert_eq!(
+            restored.saved_auto_level("microphone").unwrap().boost_db,
+            7.5
+        );
+        assert!(restored.saved_auto_level("headset").is_none());
+        restored.params.gain_target_dbfs = -25;
+        assert!(restored.saved_auto_level("microphone").is_none());
+    }
+
     #[test]
     fn legacy_preferences_keep_settings_after_removing_noise_modes() {
-        #[derive(Default)]
-        struct TestStorage(Option<String>);
-
-        impl eframe::Storage for TestStorage {
-            fn get_string(&self, _: &str) -> Option<String> {
-                self.0.clone()
-            }
-            fn set_string(&mut self, _: &str, value: String) {
-                self.0 = Some(value);
-            }
-            fn remove_string(&mut self, _: &str) {
-                self.0 = None;
-            }
-            fn flush(&mut self) {}
-        }
-
         let legacy = r#"(params:(input_gain_db:6, output_gain_db:-4.6, attenuation:18.6, gate:true, threshold:0.6, close_frames:6, denoise:false, NOISE_MODE), automatic_update_checks:false, virtual_mic_listener:false, continuous_outputs:["always-on"], listeners:{"playback":"recorder"})"#;
         for field in ["", "noise_mode:Performance", "noise_mode:Quality"] {
             let mut storage = TestStorage(Some(legacy.replace("NOISE_MODE", field)));
@@ -1504,6 +1563,7 @@ mod tests {
             assert_eq!(old.params.attenuation, 19);
             assert_eq!(old.params.gain_target_dbfs, -20);
             assert!(!old.params.denoise && !old.params.auto_gain && !old.params.echo_cancel);
+            assert!(old.auto_level_gain.is_none());
             assert!(!old.automatic_update_checks);
             assert_eq!(old.speaker, None);
             assert_eq!(

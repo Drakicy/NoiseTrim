@@ -19,6 +19,12 @@ pub const MAX_GAIN_TARGET_DBFS: i32 = -14;
 const DENOISER_RESTART_HOPS: usize = 12;
 pub type Frame = [f32; HOP];
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct AutoLevelGain {
+    pub target_dbfs: i32,
+    pub boost_db: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Params {
@@ -158,6 +164,14 @@ impl Pipeline {
 
     pub fn delay_samples(&self) -> usize {
         DELAY_SAMPLES
+    }
+
+    pub(crate) fn restore_auto_level_gain(&mut self, gain: Option<AutoLevelGain>) {
+        self.auto_gain.learned_gain = gain;
+    }
+
+    pub(crate) fn auto_level_gain(&self) -> Option<AutoLevelGain> {
+        self.auto_gain.learned_gain
     }
 
     pub fn process(&mut self, raw: &Frame, params: Params) -> Result<(Frame, Levels)> {
