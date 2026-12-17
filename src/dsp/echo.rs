@@ -69,7 +69,6 @@ impl Drop for Model {
 
 pub(crate) struct EchoCancellation {
     model: Model,
-    stereo: bool,
     microphone: Downsample,
     speaker: Downsample,
     output: Upsample,
@@ -79,16 +78,11 @@ pub(crate) struct EchoCancellation {
 }
 
 impl EchoCancellation {
-    pub(crate) fn new(channels: u16) -> Result<Self> {
-        ensure!(
-            matches!(channels, 1 | 2),
-            "LocalVQE expects a mono or stereo reference"
-        );
+    pub(crate) fn new() -> Result<Self> {
         let mut output_queue = VecDeque::with_capacity(HOP + QUEUE_DELAY);
         output_queue.resize(QUEUE_DELAY, 0.0);
         Ok(Self {
             model: Model::new()?,
-            stereo: channels == 2,
             microphone: Downsample::default(),
             speaker: Downsample::default(),
             output: Upsample::default(),
@@ -98,14 +92,9 @@ impl EchoCancellation {
         })
     }
 
-    pub(crate) fn process(&mut self, reference: &[Frame; 2], mic: &Frame) -> Result<Frame> {
-        let mono = if self.stereo {
-            std::array::from_fn(|i| (reference[0][i] + reference[1][i]) * 0.5)
-        } else {
-            reference[0]
-        };
+    pub(crate) fn process(&mut self, reference: &Frame, mic: &Frame) -> Result<Frame> {
         self.microphone_queue.extend(self.microphone.run(mic));
-        self.speaker_queue.extend(self.speaker.run(&mono));
+        self.speaker_queue.extend(self.speaker.run(reference));
         while self.microphone_queue.len() >= BLOCK {
             let mut microphone = [0.0; BLOCK];
             let mut speaker = [0.0; BLOCK];
@@ -143,14 +132,14 @@ mod tests {
 
     #[test]
     fn keeps_fixed_latency_across_the_capture_and_model_cadences() {
-        let mut aec = EchoCancellation::new(2).unwrap();
+        let mut aec = EchoCancellation::new().unwrap();
         let mut output = Vec::new();
         for hop in 0..16 {
             let mut microphone = [0.0; HOP];
             if hop == 1 {
                 microphone[0] = 0.5;
             }
-            output.extend(aec.process(&[[0.0; HOP]; 2], &microphone).unwrap());
+            output.extend(aec.process(&[0.0; HOP], &microphone).unwrap());
         }
         let peak = output
             .iter()
@@ -190,7 +179,7 @@ mod tests {
             include_bytes!("../../tests/fixtures/voicebank/clean/p226_004.wav"),
             -16.0,
         );
-        let mut aec = EchoCancellation::new(1).unwrap();
+        let mut aec = EchoCancellation::new().unwrap();
         let len = 11 * RATE;
         let reference: Vec<_> = (0..len).map(|i| far[i % far.len()]).collect();
         let voice: Vec<_> = (0..len)
@@ -209,7 +198,7 @@ mod tests {
                 voice[i] + echo
             });
             capture.extend(microphone);
-            output.extend(aec.process(&[*far, [0.0; HOP]], &microphone).unwrap());
+            output.extend(aec.process(far, &microphone).unwrap());
         }
         let delay = 348;
         let echo_loss = 10.0

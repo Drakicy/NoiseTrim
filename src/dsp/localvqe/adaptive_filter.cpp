@@ -32,7 +32,11 @@ struct daf_frontend {
 
     // filter state
     std::vector<float> Hr, Hi;             // (N, NB)
-    std::vector<float> Xr_r, Xr_i;         // (N, NB) ring, newest at p=0
+    std::vector<float> Xr_r, Xr_i;         // (N, NB) ring
+    size_t spectrum_head = 0;
+    size_t reference_partition(int age) const {
+        return ((spectrum_head + age) % N) * NB;
+    }
     std::vector<float> P;                  // (N, NB)
     std::vector<float> x_old;              // (M)
     int p_idx = 0;
@@ -45,21 +49,22 @@ struct daf_frontend {
     // GCC state
     std::vector<float> gcc_Sr, gcc_Si;     // (G_NFFT/2+1)
     std::vector<float> mic_ring, ref_ring; // G_WIN history for windows
+    size_t gcc_head = 0;                  // oldest sample, also the next write
     long long n_seen = 0;
     float gcc_maxrms = 1e-12f;
-    float gcc_conf = 0.0f;                 // confidence of the last gcc_update
+    int gcc_best = 0;                      // peak of the accumulated GCC spectrum
+    float gcc_conf = 0.0f;                 // confidence of that peak
     int cur_shift = 0;                     // applied ref delay (samples)
     int earlier_lag = -1;                  // previous credible earlier peak
     bool gcc_locked = false;               // shift locked after first confident
                                            // estimate past LOCK_AFTER (stable
                                            // ref stream; re-shifts force filter
                                            // re-convergence)
-    static constexpr long long LOCK_AFTER = 56000;  // 3.5 s                     // applied ref delay (samples)
+    static constexpr long long LOCK_AFTER = 56000;  // 3.5 s
 
     // ref delay line for shift application
     std::vector<float> ref_dline;          // G_MAXLAG + M
     size_t ref_dpos = 0;
-
 };
 
 // The filter runs several transforms per block. Cache bit reversal and the
@@ -153,6 +158,7 @@ void daf_reset(daf_frontend& fe) {
     const int N = daf_frontend::N, NB = daf_frontend::NB, M = daf_frontend::M;
     fe.Hr.assign((size_t)N*NB + 16, 0); fe.Hi.assign((size_t)N*NB + 16, 0);
     fe.Xr_r.assign((size_t)N*NB + 16, 0); fe.Xr_i.assign((size_t)N*NB + 16, 0);
+    fe.spectrum_head = 0;
     fe.P.assign((size_t)N*NB + 16, daf_frontend::P_INIT);
     fe.x_old.assign(M, 0);
     fe.p_idx = 0;
@@ -163,8 +169,10 @@ void daf_reset(daf_frontend& fe) {
     fe.gcc_Si.assign(daf_frontend::G_NFFT/2 + 1, 0);
     fe.mic_ring.assign(daf_frontend::G_WIN, 0);
     fe.ref_ring.assign(daf_frontend::G_WIN, 0);
+    fe.gcc_head = 0;
     fe.n_seen = 0;
     fe.gcc_maxrms = 1e-12f;
+    fe.gcc_best = 0;
     fe.gcc_conf = 0.0f;
     fe.cur_shift = 0;
     fe.gcc_locked = false;
@@ -173,22 +181,34 @@ void daf_reset(daf_frontend& fe) {
     fe.ref_dpos = 0;
 }
 
+// Put weights for adjacent gates next to each other so the compiler can
+// vectorize across gates while preserving each dot product's summation order.
+template <size_t Inputs, size_t Gates>
+constexpr auto transpose_gates(const std::array<float, Inputs * Gates>& weights) {
+    std::array<float, Inputs * Gates> transposed{};
+    for (size_t gate = 0; gate < Gates; ++gate)
+        for (size_t input = 0; input < Inputs; ++input)
+            transposed[input * Gates + gate] = weights[gate * Inputs + input];
+    return transposed;
+}
+
 // torch GRUCell: gates [r,z,n]; h' = (1-z)*n + z*h
-static void gru_cell(const float* x, int nin, float* h, int nh,
-                     const float* wih, const float* whh,
-                     const float* bih, const float* bhh,
-                     float* gi /*3nh*/, float* gh /*3nh*/) {
-    for (int g = 0; g < 3 * nh; g++) {
-        float s = bih[g];
-        const float* w = wih + (size_t)g * nin;
-        for (int i = 0; i < nin; i++) s += w[i] * x[i];
-        gi[g] = s;
-        float t = bhh[g];
-        const float* v = whh + (size_t)g * nh;
-        for (int i = 0; i < nh; i++) t += v[i] * h[i];
-        gh[g] = t;
-    }
-    for (int i = 0; i < nh; i++) {
+template <size_t Inputs, size_t Gates>
+static void gru_cell(const float* x, float* h,
+                     const std::array<float, Inputs * Gates>& wih,
+                     const std::array<float, Gates * (Gates / 3)>& whh,
+                     const std::array<float, Gates>& bih,
+                     const std::array<float, Gates>& bhh) {
+    constexpr size_t nh = Gates / 3;
+    auto gi = bih;
+    auto gh = bhh;
+    for (size_t input = 0; input < Inputs; ++input)
+        for (size_t gate = 0; gate < Gates; ++gate)
+            gi[gate] += wih[input * Gates + gate] * x[input];
+    for (size_t input = 0; input < nh; ++input)
+        for (size_t gate = 0; gate < Gates; ++gate)
+            gh[gate] += whh[input * Gates + gate] * h[input];
+    for (size_t i = 0; i < nh; ++i) {
         const float r = 1.0f / (1.0f + expf(-(gi[i] + gh[i])));
         const float z = 1.0f / (1.0f + expf(-(gi[nh+i] + gh[nh+i])));
         const float n = tanhf(gi[2*nh+i] + r * gh[2*nh+i]);
@@ -211,6 +231,12 @@ static void cos_ln(const float* in, float* out, const float* w, const float* b, 
 
 static inline float log10e(float x) { return log10f(x + 1e-10f); }
 
+static void copy_gcc_window(const std::vector<float>& ring, size_t head, float* output) {
+    // Keep the original oldest-to-newest order for both the RMS sum and FFT.
+    output = std::copy(ring.begin() + head, ring.end(), output);
+    std::copy(ring.begin(), ring.begin() + head, output);
+}
+
 // ── GCC-PHAT (gated growing sum); updates fe.cur_shift every hop ───────────
 static void gcc_update(daf_frontend& fe) {
     // A locked positive shift makes earlier echoes non-causal. Probe a
@@ -223,8 +249,9 @@ static void gcc_update(daf_frontend& fe) {
     const int W = daf_frontend::G_WIN, NF = daf_frontend::G_NFFT;
     static thread_local std::vector<float> Xr(NF/2+1), Xi(NF/2+1), Dr(NF/2+1), Di(NF/2+1);
     static thread_local std::vector<float> pad(NF), c(NF);
+    copy_gcc_window(fe.ref_ring, fe.gcc_head, pad.data());
     float rms = 0;
-    for (int i = 0; i < W; i++) rms += fe.ref_ring[i] * fe.ref_ring[i];
+    for (int i = 0; i < W; i++) rms += pad[i] * pad[i];
     rms = sqrtf(rms / W);
     fe.gcc_maxrms = std::max(fe.gcc_maxrms, rms);
     const bool keep = rms > fe.gcc_maxrms * powf(10.0f, -daf_frontend::G_GATE_DB / 20.0f);
@@ -233,12 +260,14 @@ static void gcc_update(daf_frontend& fe) {
         std::fill(fe.gcc_Sr.begin(), fe.gcc_Sr.end(), 0.f);
         std::fill(fe.gcc_Si.begin(), fe.gcc_Si.end(), 0.f);
     }
+    // A gated-out window leaves the accumulated spectrum and its peak intact.
+    // The delay lock check below still runs at the same cadence.
+    int best = fe.gcc_best;
+    float conf = fe.gcc_conf;
     if (keep || probe) {
-        std::memcpy(pad.data(), fe.ref_ring.data(), W * sizeof(float));
         std::memset(pad.data() + W, 0, (NF - W) * sizeof(float));
         rfft(pad.data(), NF, Xr.data(), Xi.data());
-        std::memcpy(pad.data(), fe.mic_ring.data(), W * sizeof(float));
-        std::memset(pad.data() + W, 0, (NF - W) * sizeof(float));
+        copy_gcc_window(fe.mic_ring, fe.gcc_head, pad.data());
         rfft(pad.data(), NF, Dr.data(), Di.data());
         for (int k = 0; k <= NF/2; k++) {
             const float sr = Dr[k]*Xr[k] + Di[k]*Xi[k];     // D * conj(X)
@@ -247,16 +276,17 @@ static void gcc_update(daf_frontend& fe) {
             fe.gcc_Sr[k] += sr / mag;
             fe.gcc_Si[k] += si / mag;
         }
+        irfft(fe.gcc_Sr.data(), fe.gcc_Si.data(), NF, c.data());
+        best = 0;
+        float peak = c[0], asum = 0;
+        for (int l = 0; l < daf_frontend::G_MAXLAG; l++) {
+            // An earlier echo may also have reversed polarity.
+            const float score = probe ? fabsf(c[l]) : c[l];
+            if (score > peak) { peak = score; best = l; }
+            asum += fabsf(c[l]);
+        }
+        conf = peak / (asum / daf_frontend::G_MAXLAG + 1e-12f);
     }
-    irfft(fe.gcc_Sr.data(), fe.gcc_Si.data(), NF, c.data());
-    int best = 0; float peak = c[0], asum = 0;
-    for (int l = 0; l < daf_frontend::G_MAXLAG; l++) {
-        // An earlier echo may also have reversed polarity.
-        const float score = probe ? fabsf(c[l]) : c[l];
-        if (score > peak) { peak = score; best = l; }
-        asum += fabsf(c[l]);
-    }
-    const float conf = peak / (asum / daf_frontend::G_MAXLAG + 1e-12f);
     if (probe) {
         // Require two consistent peaks before disturbing a learned path.
         // Fall back to the raw reference, which covers all G_MAXLAG lags.
@@ -269,6 +299,7 @@ static void gcc_update(daf_frontend& fe) {
         }
         return;
     }
+    fe.gcc_best = best;
     fe.gcc_conf = conf;
     fe.cur_shift = (conf > daf_frontend::G_CONF_THR)
         ? std::max(0, best - daf_frontend::M) / daf_frontend::M * daf_frontend::M
@@ -284,7 +315,7 @@ static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
               NF = daf_frontend::NFFT;
     static thread_local std::vector<float> xn(NF), Xr_(NB), Xi_(NB),
         Yr(NB), Yi(NB), buf(NF), Er(NB), Ei(NB), Dr(NB), Di(NB), X2(NB),
-        fb(10), fbn(18), fg(10), gi(48), gh(48), gbin(NB), spart(N),
+        fb(10), fbn(18), fg(10), gbin(NB), spart(N),
         mu((size_t)N*NB), meanP(NB), fbins((size_t)NB*10);
 
     // analysis
@@ -293,11 +324,11 @@ static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
     std::memcpy(fe.x_old.data(), x_cur, M * sizeof(float));
     rfft(xn.data(), NF, Xr_.data(), Xi_.data());
 
-    // push into ring: newest at partition 0 (shift down)
-    std::memmove(fe.Xr_r.data() + NB, fe.Xr_r.data(), (size_t)(N-1)*NB*sizeof(float));
-    std::memmove(fe.Xr_i.data() + NB, fe.Xr_i.data(), (size_t)(N-1)*NB*sizeof(float));
-    std::memcpy(fe.Xr_r.data(), Xr_.data(), NB * sizeof(float));
-    std::memcpy(fe.Xr_i.data(), Xi_.data(), NB * sizeof(float));
+    // Advance the history without moving the older spectra.
+    fe.spectrum_head = (fe.spectrum_head + N - 1) % N;
+    const size_t newest = fe.reference_partition(0);
+    std::memcpy(fe.Xr_r.data() + newest, Xr_.data(), NB * sizeof(float));
+    std::memcpy(fe.Xr_i.data() + newest, Xi_.data(), NB * sizeof(float));
 
     // predict echo — k-tiled: accumulators stay in registers across the
     // 128-partition reduction (was: Yr/Yi round-tripped L1 every p).
@@ -309,8 +340,9 @@ static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
             for (int p = 0; p < N; p++) {
                 const float* __restrict hr = &fe.Hr[(size_t)p*NB] + k0;
                 const float* __restrict hi = &fe.Hi[(size_t)p*NB] + k0;
-                const float* __restrict xr = &fe.Xr_r[(size_t)p*NB] + k0;
-                const float* __restrict xi = &fe.Xr_i[(size_t)p*NB] + k0;
+                const size_t reference = fe.reference_partition(p) + k0;
+                const float* __restrict xr = &fe.Xr_r[reference];
+                const float* __restrict xi = &fe.Xr_i[reference];
                 for (int k = 0; k < 16; k++) {
                     ar[k] += hr[k]*xr[k] - hi[k]*xi[k];
                     ai[k] += hr[k]*xi[k] + hi[k]*xr[k];
@@ -336,8 +368,9 @@ static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
             const int kn = std::min(16, NB - k0);
             float a2[16] = {0}, am[16] = {0};
             for (int p = 0; p < N; p++) {
-                const float* __restrict xr = &fe.Xr_r[(size_t)p*NB] + k0;
-                const float* __restrict xi = &fe.Xr_i[(size_t)p*NB] + k0;
+                const size_t reference = fe.reference_partition(p) + k0;
+                const float* __restrict xr = &fe.Xr_r[reference];
+                const float* __restrict xi = &fe.Xr_i[reference];
                 const float* __restrict pp = &fe.P[(size_t)p*NB] + k0;
                 for (int k = 0; k < 16; k++) {
                     a2[k] += xr[k]*xr[k] + xi[k]*xi[k];
@@ -370,21 +403,25 @@ static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
         for (int j = 0; j < 10; j++) fg[j] += fbins[(size_t)k*10 + j];
     for (int j = 0; j < 10; j++) fg[j] /= (float)NB;
     cos_ln(fg.data(), fb.data(), weights::g_ln_w.data(), weights::g_ln_b.data(), 10);
-    gru_cell(fb.data(), 10, fe.hg.data(), 8,
-             weights::g_wih.data(), weights::g_whh.data(), weights::g_bih.data(), weights::g_bhh.data(),
-             gi.data(), gh.data());
+    static constexpr auto global_input = transpose_gates<10, 24>(weights::g_wih);
+    static constexpr auto global_hidden = transpose_gates<8, 24>(weights::g_whh);
+    gru_cell<10>(fb.data(), fe.hg.data(), global_input, global_hidden,
+                 weights::g_bih, weights::g_bhh);
     // per-bin backbone: [LN6(f)|cos|ctx8] -> GRU(18->16) -> g = 2σ(head)
+    static constexpr auto bin_input = transpose_gates<18, 48>(weights::b_wih);
+    static constexpr auto bin_hidden = transpose_gates<16, 48>(weights::b_whh);
     for (int k = 0; k < NB; k++) {
         cos_ln(&fbins[(size_t)k*10], fbn.data(), weights::b_ln_w.data(), weights::b_ln_b.data(), 10);
         std::memcpy(fbn.data() + 10, fe.hg.data(), 8 * sizeof(float));
-        gru_cell(fbn.data(), 18, &fe.hb[(size_t)k*16], 16,
-                 weights::b_wih.data(), weights::b_whh.data(), weights::b_bih.data(), weights::b_bhh.data(),
-                 gi.data(), gh.data());
+        gru_cell<18>(fbn.data(), &fe.hb[(size_t)k*16], bin_input, bin_hidden,
+                     weights::b_bih, weights::b_bhh);
         float z = weights::head_b[0];
         for (int i = 0; i < 16; i++) z += weights::head_w[i] * fe.hb[(size_t)k*16 + i];
         gbin[k] = 2.0f / (1.0f + expf(-z));
     }
     // per-partition branch: [LN2(logH2,logP)|ctx8] -> GRU(10->8) -> s = 2σ
+    static constexpr auto partition_input = transpose_gates<10, 24>(weights::p_wih);
+    static constexpr auto partition_hidden = transpose_gates<8, 24>(weights::p_whh);
     for (int p = 0; p < N; p++) {
         float h2 = 0, pm = 0;
         const float* hr = &fe.Hr[(size_t)p*NB]; const float* hi = &fe.Hi[(size_t)p*NB];
@@ -398,9 +435,8 @@ static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
         in10[0] = (f2[0]-mean)*inv*weights::p_ln_w[0] + weights::p_ln_b[0];
         in10[1] = (f2[1]-mean)*inv*weights::p_ln_w[1] + weights::p_ln_b[1];
         std::memcpy(in10 + 2, fe.hg.data(), 8 * sizeof(float));
-        gru_cell(in10, 10, &fe.hp[(size_t)p*8], 8,
-                 weights::p_wih.data(), weights::p_whh.data(), weights::p_bih.data(), weights::p_bhh.data(),
-                 gi.data(), gh.data());
+        gru_cell<10>(in10, &fe.hp[(size_t)p*8], partition_input, partition_hidden,
+                     weights::p_bih, weights::p_bhh);
         float z = weights::p_head_b[0];
         for (int i = 0; i < 8; i++) z += weights::p_head_w[i] * fe.hp[(size_t)p*8 + i];
         spart[p] = 2.0f / (1.0f + expf(-z));
@@ -447,7 +483,8 @@ static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
             std::fill(Yr.begin(), Yr.end(), 0.0f); std::fill(Yi.begin(), Yi.end(), 0.0f);
             for (int p = 0; p < N; p++) {
                 const float* hr = &fe.Hr[(size_t)p*NB]; const float* hi = &fe.Hi[(size_t)p*NB];
-                const float* xr = &fe.Xr_r[(size_t)p*NB]; const float* xi = &fe.Xr_i[(size_t)p*NB];
+                const size_t reference = fe.reference_partition(p);
+                const float* xr = &fe.Xr_r[reference]; const float* xi = &fe.Xr_i[reference];
                 float* __restrict yr = Yr.data(); float* __restrict yi = Yi.data();
                 for (int k = 0; k < NB; k++) {
                     yr[k] += hr[k]*xr[k] - hi[k]*xi[k];
@@ -463,8 +500,9 @@ static void daf_block(daf_frontend& fe, const float* d_cur, const float* x_cur,
         for (int p = 0; p < N; p++) {
             float* __restrict hr = &fe.Hr[(size_t)p*NB];
             float* __restrict hi = &fe.Hi[(size_t)p*NB];
-            const float* __restrict xr = &fe.Xr_r[(size_t)p*NB];
-            const float* __restrict xi = &fe.Xr_i[(size_t)p*NB];
+            const size_t reference = fe.reference_partition(p);
+            const float* __restrict xr = &fe.Xr_r[reference];
+            const float* __restrict xi = &fe.Xr_i[reference];
             const float* __restrict mp = &mu[(size_t)p*NB];
             const float* __restrict err = er; const float* __restrict eii = ei;
             for (int k = 0; k < NB; k++) {
@@ -489,11 +527,11 @@ void daf_process(daf_frontend& fe, const float* mic, const float* ref,
     const int M = daf_frontend::M, W = daf_frontend::G_WIN;
     const int DL = (int)fe.ref_dline.size();
     for (int o = 0; o < hop; o += M) {
-        // GCC rings + hop cadence
-        std::memmove(fe.mic_ring.data(), fe.mic_ring.data() + M, (W - M) * sizeof(float));
-        std::memcpy(fe.mic_ring.data() + W - M, mic + o, M * sizeof(float));
-        std::memmove(fe.ref_ring.data(), fe.ref_ring.data() + M, (W - M) * sizeof(float));
-        std::memcpy(fe.ref_ring.data() + W - M, ref + o, M * sizeof(float));
+        // The GCC window contains whole blocks, so writes never straddle its end.
+        static_assert(W % M == 0);
+        std::memcpy(fe.mic_ring.data() + fe.gcc_head, mic + o, M * sizeof(float));
+        std::memcpy(fe.ref_ring.data() + fe.gcc_head, ref + o, M * sizeof(float));
+        fe.gcc_head = (fe.gcc_head + M) % W;
         // ref delay line (linear ring)
         for (int i = 0; i < M; i++)
             fe.ref_dline[(fe.ref_dpos + i) % DL] = ref[o + i];

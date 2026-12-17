@@ -79,7 +79,7 @@ impl EchoReference {
 struct ReferenceStream {
     _stream: Stream,
     speaker: DeviceId,
-    input: Consumer<[f32; 2]>,
+    input: Consumer<f32>,
     errors: Receiver<()>,
     resampler: Option<ReferenceResampler>,
     echo: EchoCancellation,
@@ -93,14 +93,13 @@ impl ReferenceStream {
             rate >= 8_000 && supported.channels() > 0,
             "Unsupported speaker reference format"
         );
-        let channels = if supported.channels() == 2 { 2 } else { 1 };
         let resampler = (rate != RATE)
-            .then(|| ReferenceResampler::new(rate, channels))
+            .then(|| ReferenceResampler::new(rate))
             .transpose()?;
         let (producer, input) = RingBuffer::new(rate / 4);
         let (send_error, errors) = mpsc::sync_channel(1);
         let config = stream_config(&monitor, &supported);
-        let echo = EchoCancellation::new(channels)?;
+        let echo = EchoCancellation::new()?;
         let stream = pcm_format!(
             supported.sample_format(),
             reference_capture,
@@ -123,7 +122,7 @@ impl ReferenceStream {
         let chunk = self
             .resampler
             .as_ref()
-            .map_or(HOP, |resampler| resampler.interleaved.len());
+            .map_or(HOP, |resampler| resampler.input.len());
         let available = self.input.slots();
         if available > 6 * chunk {
             self.input.read_chunk(available - 2 * chunk)?.commit_all();
@@ -132,79 +131,40 @@ impl ReferenceStream {
             }
         }
         // Some loopback drivers stop supplying frames during digital silence.
-        let mut render = [[0.0; HOP]; 2];
+        let mut render = [0.0; HOP];
         if let Some(resampler) = &mut self.resampler {
             resampler.read(&mut self.input, &mut render)?;
         } else if self.input.slots() >= HOP {
-            // At 48 kHz, read directly into AEC3's planar frame without a staging queue.
-            let frames = self.input.read_chunk(HOP)?;
-            let (head, tail) = frames.as_slices();
-            let [left, right] = &mut render;
-            for ((left, right), &[a, b]) in left.iter_mut().zip(right).zip(head.iter().chain(tail))
-            {
-                *left = a;
-                *right = b;
-            }
-            frames.commit_all();
+            self.input.pop_entire_slice(&mut render)?;
         }
         self.echo.process(&render, mic)
     }
 }
 
 struct ReferenceResampler {
-    interleaved: Vec<[f32; 2]>,
-    planar: [Vec<f32>; 2],
-    left: Converter,
-    right: Option<Converter>,
-    decoded: VecDeque<[f32; 2]>,
+    input: Vec<f32>,
+    converter: Converter,
+    decoded: VecDeque<f32>,
 }
 
 impl ReferenceResampler {
-    fn new(rate: usize, channels: u16) -> Result<Self> {
+    fn new(rate: usize) -> Result<Self> {
         let chunk = rate / 100;
-        let right = (channels == 2)
-            .then(|| Converter::new(rate, RATE, chunk))
-            .transpose()?;
         Ok(Self {
-            interleaved: vec![[0.0; 2]; chunk],
-            planar: [
-                vec![0.0; chunk],
-                vec![0.0; if right.is_some() { chunk } else { 0 }],
-            ],
-            left: Converter::new(rate, RATE, chunk)?,
-            right,
+            input: vec![0.0; chunk],
+            converter: Converter::new(rate, RATE, chunk)?,
             decoded: VecDeque::with_capacity(HOP * 3),
         })
     }
 
-    fn read(&mut self, input: &mut Consumer<[f32; 2]>, render: &mut [Frame; 2]) -> Result<()> {
-        let chunk = self.interleaved.len();
-        while self.decoded.len() < HOP && input.slots() >= chunk {
-            input.pop_entire_slice(&mut self.interleaved)?;
-            let [left, right] = &mut self.planar;
-            for (dest, &[sample, _]) in left.iter_mut().zip(&self.interleaved) {
-                *dest = sample;
-            }
-            let left = self.left.run(left)?;
-            if let Some(converter) = &mut self.right {
-                for (dest, &[_, sample]) in right.iter_mut().zip(&self.interleaved) {
-                    *dest = sample;
-                }
-                let right = converter.run(right)?;
-                self.decoded
-                    .extend(left.iter().zip(right).map(|(&a, &b)| [a, b]));
-            } else {
-                self.decoded.extend(left.iter().map(|&a| [a, 0.0]));
-            }
+    fn read(&mut self, input: &mut Consumer<f32>, render: &mut Frame) -> Result<()> {
+        while self.decoded.len() < HOP && input.slots() >= self.input.len() {
+            input.pop_entire_slice(&mut self.input)?;
+            self.decoded.extend(self.converter.run(&self.input)?);
         }
-        let [left, right] = render;
-        for ((left, right), [a, b]) in left
-            .iter_mut()
-            .zip(right)
-            .zip(self.decoded.drain(..self.decoded.len().min(HOP)))
-        {
-            *left = a;
-            *right = b;
+        let ready = self.decoded.len().min(HOP);
+        for (destination, sample) in render.iter_mut().zip(self.decoded.drain(..ready)) {
+            *destination = sample;
         }
         Ok(())
     }
@@ -252,40 +212,17 @@ fn reference_device(_: Device, _: &DeviceId) -> Result<(Device, SupportedStreamC
 fn reference_capture<T>(
     device: &Device,
     config: StreamConfig,
-    mut output: Producer<[f32; 2]>,
+    output: Producer<f32>,
     errors: SyncSender<()>,
 ) -> Result<Stream>
 where
     T: SizedSample + 'static,
     f32: FromSample<T>,
 {
-    let channels = config.channels as usize;
+    let mut capture = reference_audio(output, config.channels as usize);
     let stream = device.build_input_stream(
         config,
-        move |samples: &[T], _| {
-            let frames = samples.chunks_exact(channels);
-            let count = output.slots().min(frames.len());
-            if let Ok(mut chunk) = output.write_chunk(count) {
-                let (head, tail) = chunk.as_mut_slices();
-                for (destination, samples) in head.iter_mut().chain(tail).zip(frames) {
-                    let convert = |sample: &T| {
-                        let sample = sample.to_sample::<f32>();
-                        if sample.is_finite() {
-                            sample.clamp(-1.0, 1.0)
-                        } else {
-                            0.0
-                        }
-                    };
-                    *destination = if channels == 2 {
-                        [convert(&samples[0]), convert(&samples[1])]
-                    } else {
-                        let mono = samples.iter().map(convert).sum::<f32>() / channels as f32;
-                        [mono; 2]
-                    };
-                }
-                chunk.commit_all();
-            }
-        },
+        move |samples: &[T], _| capture(samples),
         move |error| {
             if !matches!(
                 error.kind(),
@@ -298,4 +235,92 @@ where
     )?;
     stream.play()?;
     Ok(stream)
+}
+
+fn reference_audio<T>(mut output: Producer<f32>, channels: usize) -> impl FnMut(&[T]) + Send
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    // LocalVQE uses one reference channel. Downmix before buffering and resampling.
+    move |samples| {
+        let frames = samples.chunks_exact(channels);
+        let count = output.slots().min(frames.len());
+        if let Ok(mut chunk) = output.write_chunk(count) {
+            let (head, tail) = chunk.as_mut_slices();
+            for (destination, samples) in head.iter_mut().chain(tail).zip(frames) {
+                *destination = samples
+                    .iter()
+                    .map(|sample| {
+                        let sample = sample.to_sample::<f32>();
+                        if sample.is_finite() {
+                            sample.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .sum::<f32>()
+                    / channels as f32;
+            }
+            chunk.commit_all();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downmix_clamps_input_and_handles_nonfinite_samples() -> Result<()> {
+        let (output, mut input) = RingBuffer::new(4);
+        let mut capture = reference_audio(output, 2);
+        capture(&[2.0_f32, -0.5, f32::NAN, -2.0, 0.75, f32::INFINITY]);
+        let mut mixed = [0.0; 3];
+        input.pop_entire_slice(&mut mixed)?;
+        assert_eq!(mixed, [0.25, -0.5, 0.375]);
+        Ok(())
+    }
+
+    #[test]
+    fn downmix_before_resampling_matches_resampling_both_channels() -> Result<()> {
+        for rate in [44_100, 96_000] {
+            let chunk = rate / 100;
+            let (output, mut input) = RingBuffer::new(4 * chunk);
+            let mut capture = reference_audio(output, 2);
+            let mut mono = ReferenceResampler::new(rate)?;
+            let mut left = Converter::new(rate, RATE, chunk)?;
+            let mut right = Converter::new(rate, RATE, chunk)?;
+            let mut expected = VecDeque::new();
+            for hop in 0..14 {
+                if hop != 5 {
+                    let samples = |frequency: f32, gain: f32| -> Vec<f32> {
+                        (0..chunk)
+                            .map(|i| {
+                                let t = (hop * chunk + i) as f32 / rate as f32;
+                                (std::f32::consts::TAU * frequency * t).sin() * gain
+                            })
+                            .collect()
+                    };
+                    let a = samples(317.0, 0.7);
+                    let b = samples(2_093.0, 0.3);
+                    let stereo: Vec<_> = a.iter().zip(&b).flat_map(|(&a, &b)| [a, b]).collect();
+                    capture(&stereo);
+                    expected.extend(
+                        left.run(&a)?
+                            .iter()
+                            .zip(right.run(&b)?)
+                            .map(|(a, b)| (a + b) * 0.5),
+                    );
+                }
+                let mut render = [0.0; HOP];
+                mono.read(&mut input, &mut render)?;
+                for actual in render {
+                    let expected = expected.pop_front().unwrap_or_default();
+                    assert!((actual - expected).abs() < 1e-6);
+                }
+            }
+        }
+        Ok(())
+    }
 }
