@@ -1,3 +1,4 @@
+mod denoiser;
 #[cfg(any(target_os = "windows", test))]
 mod listener_pair;
 #[cfg(native_pipewire)]
@@ -27,6 +28,7 @@ use cpal::{
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
 
+use denoiser::DenoiserPreparation;
 use playback_queue::{LateAudio, PlaybackQueue};
 
 use crate::{
@@ -608,8 +610,7 @@ impl Worker {
     }
 
     fn run(&mut self, input: &str, route: Option<Route>, listener: &Listener) -> Result<()> {
-        // Keep a clean initial state for each period of capture.
-        let template = Pipeline::new(self.controls.load())?;
+        let mut denoiser = DenoiserPreparation::new(self.controls.load())?;
         let listener_signal = ListenerSignal::new();
         let mut retry_delay = FIRST_RETRY;
         while !self.stop.load(Relaxed) {
@@ -618,7 +619,7 @@ impl Worker {
                     self.run_route(
                         input,
                         &mut routing,
-                        &template,
+                        &mut denoiser,
                         &listener_signal,
                         &mut retry_delay,
                     )
@@ -635,7 +636,7 @@ impl Worker {
         &mut self,
         input: &str,
         routing: &mut Routing,
-        template: &Pipeline,
+        denoiser: &mut DenoiserPreparation,
         listener_signal: &ListenerSignal,
         retry_delay: &mut Duration,
     ) -> Result<()> {
@@ -656,7 +657,7 @@ impl Worker {
                 let next_state = if demand {
                     if active.is_none() {
                         routing.check_endpoint()?;
-                        match self.open_streams(input, routing, template) {
+                        match self.open_streams(input, routing, params, denoiser) {
                             Ok(streams) => {
                                 active = Some(streams);
                                 #[cfg(target_os = "windows")]
@@ -682,6 +683,9 @@ impl Worker {
             }
 
             if let Some(streams) = &mut active {
+                if let Some(model) = denoiser.update(params)? {
+                    streams.capture.pipeline.set_denoiser(model);
+                }
                 let processed = streams.check(&self.meters, now).and_then(|()| {
                     streams.echo.update(
                         params.echo_cancel && !matches!(routing, Routing::DefaultOutput),
@@ -726,9 +730,15 @@ impl Worker {
         Ok(())
     }
 
-    fn open_streams(&self, input: &str, routing: &Routing, template: &Pipeline) -> Result<Streams> {
+    fn open_streams(
+        &self,
+        input: &str,
+        routing: &Routing,
+        params: Params,
+        denoiser: &DenoiserPreparation,
+    ) -> Result<Streams> {
         let input = device(input, true).context("Find the selected microphone")?;
-        let pipeline = template.clone();
+        let pipeline = Pipeline::with_denoiser(params, denoiser.for_capture());
         let echo = echo_reference::EchoReference::default();
         #[cfg(native_pipewire)]
         if let Routing::Native(source) = routing {

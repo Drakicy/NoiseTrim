@@ -62,7 +62,7 @@ impl Model {
 }
 
 #[derive(Clone)]
-pub(super) struct Denoiser {
+pub(crate) struct Denoiser {
     model: Arc<Model>,
     initial_state: Arc<[f32]>,
     state: Vec<f32>,
@@ -78,7 +78,7 @@ pub(super) struct Denoiser {
 }
 
 impl Denoiser {
-    pub(super) fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let (model, initial) = Self::prepare_model()?;
         let state_size = initial.len();
         let mut planner = RealFftPlanner::<f32>::new();

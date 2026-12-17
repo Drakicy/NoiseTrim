@@ -8,6 +8,7 @@ use anyhow::Result;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use self::{butterworth::HighPass, output_gain::OutputGain};
+pub(crate) use dpdfnet::Denoiser;
 pub(crate) use output_average::OutputAverage;
 
 pub const RATE: usize = 48_000;
@@ -47,6 +48,10 @@ impl Default for Params {
 }
 
 impl Params {
+    pub(crate) fn denoise_enabled(self) -> bool {
+        self.denoise && self.attenuation > 0
+    }
+
     pub fn sanitized(mut self) -> Self {
         let defaults = Self::default();
         self.cutoff = finite_or(self.cutoff, defaults.cutoff).clamp(40.0, 200.0);
@@ -135,25 +140,36 @@ pub struct Pipeline {
     high_pass: HighPass,
     high_pass_mix: f32,
     dry_delay: Delay,
-    denoiser: Box<dpdfnet::Denoiser>,
+    denoiser: Option<Box<Denoiser>>,
     denoiser_mix: f32,
     denoiser_warmup: usize,
     output_gain: OutputGain,
 }
 
 impl Pipeline {
-    /// Build on the worker that will run inference.
+    /// Prepare a pipeline with the model ready for its first frame.
     pub fn new(params: Params) -> Result<Self> {
+        Ok(Self::with_denoiser(
+            params,
+            Some(Box::new(Denoiser::new()?)),
+        ))
+    }
+
+    pub(crate) fn with_denoiser(params: Params, denoiser: Option<Box<Denoiser>>) -> Self {
         let params = params.sanitized();
-        Ok(Self {
+        Self {
             high_pass: HighPass::new(params.cutoff),
             high_pass_mix: f32::from(params.high_pass),
             dry_delay: Delay::new(DELAY_SAMPLES),
-            denoiser: Box::new(dpdfnet::Denoiser::new()?),
+            denoiser,
             denoiser_mix: 0.0,
             denoiser_warmup: dpdfnet::DELAY_HOPS,
             output_gain: OutputGain::new(params.output_gain_db),
-        })
+        }
+    }
+
+    pub(crate) fn set_denoiser(&mut self, denoiser: Box<Denoiser>) {
+        self.denoiser = Some(denoiser);
     }
 
     pub fn delay_samples(&self) -> usize {
@@ -186,12 +202,14 @@ impl Pipeline {
         let cleaned = canceled.as_ref().unwrap_or(&filtered);
         let dry = self.dry_delay.push(*cleaned);
         let mut denoised = dry;
-        let denoise = params.denoise && params.attenuation > 0;
-        if denoise || self.denoiser_mix > 0.0 {
+        let denoise = params.denoise_enabled();
+        if (denoise || self.denoiser_mix > 0.0)
+            && let Some(denoiser) = &mut self.denoiser
+        {
             if self.denoiser_warmup == DENOISER_RESTART_HOPS {
-                self.denoiser.reset();
+                denoiser.reset();
             }
-            self.denoiser.process(cleaned, &mut denoised)?;
+            denoiser.process(cleaned, &mut denoised)?;
             let target = if !denoise || self.denoiser_warmup != 0 {
                 0.0
             } else if params.attenuation == FULL_ATTENUATION_DB {
