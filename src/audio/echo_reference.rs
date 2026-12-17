@@ -100,6 +100,7 @@ impl ReferenceStream {
         let (producer, input) = RingBuffer::new(rate / 4);
         let (send_error, errors) = mpsc::sync_channel(1);
         let config = stream_config(&monitor, &supported);
+        let echo = EchoCancellation::new(channels)?;
         let stream = pcm_format!(
             supported.sample_format(),
             reference_capture,
@@ -114,7 +115,7 @@ impl ReferenceStream {
             input,
             errors,
             resampler,
-            echo: EchoCancellation::new(channels),
+            echo,
         })
     }
 

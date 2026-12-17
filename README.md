@@ -1,8 +1,8 @@
 # <img src="assets/noisetrim.png" width="40" height="40" align="absmiddle" alt=""> NoiseTrim
 
-NoiseTrim is a real-time microphone noise reduction app for Windows and Linux. It reduces rumble and background noise and offers optional echo cancellation and automatic level adjustment. Audio processing runs locally, with the model included in the executable.
+NoiseTrim is a real-time microphone noise reduction app for Windows and Linux. It reduces rumble and background noise and offers optional echo cancellation and adjustable output gain. Audio processing runs locally, with the model included in the executable.
 
-![NoiseTrim on Linux showing live audio, the Auto level meter, and the processing controls](docs/images/noisetrim.png)
+![NoiseTrim on Linux showing live audio and the processing controls](docs/images/noisetrim.png)
 
 ## Audio examples
 
@@ -62,9 +62,9 @@ If a selected audio device disconnects, NoiseTrim retries the same device in the
 | **Rumble filter** | Reduces low-frequency rumble with an adjustable cutoff. |
 | **Echo cancellation** | Reduces speaker audio that leaks into your mic. **Speaker device** defaults to the system playback device. |
 | **Noise reduction** | Reduces background noise at the selected strength. |
-| **Auto level** | Adjusts the cleaned mic toward the target marked on its live output meter. |
+| **Output gain** | Applies a fixed adjustment to the cleaned microphone signal. **Fit level** measures your voice once to set the gain. |
 
-Switch each stage on or off independently. Echo cancellation and Auto level start **Off** in a fresh profile. With NoiseTrim off, choose the speakers you use for calls under **Speaker device**. Drag the marker on the **Auto level** meter or type a dBFS value to set its target. The output meter and processing graphs show levels from −60 to 0 dBFS. Quieter levels appear at the bottom of the scale.
+Switch each cleanup stage on or off independently. Echo cancellation starts **Off** in a fresh profile. With NoiseTrim off, choose the speakers you use for calls under **Speaker device**. To fit the volume, start audio in **On** or **Test**, set the target on the output meter, then click **Fit level** and speak normally for three seconds. The fitted gain is saved and can be edited. The output meter and processing graphs show levels from −60 to 0 dBFS. Quieter levels appear at the bottom of the scale.
 
 ## Signal processing
 
@@ -77,19 +77,19 @@ config:
 ---
 flowchart TD
     Mic(["Microphone input<br/>48 kHz mono · 10 ms blocks"]) --> Low["Rumble filter<br/>Butterworth"]
-    Low --> AEC["Echo cancellation<br/>Sonora AEC3"]
+    Low --> AEC["Echo cancellation<br/>LocalVQE 2.7K"]
     Speakers(["Selected speaker playback"]) -. reference .-> AEC
     AEC --> Denoise["Noise reduction<br/>DPDFNet-2 · 50 ms path"]
-    Denoise --> AGC["Auto level<br/>Target level and peak protection"]
-    AGC --> Device(["Selected output device"])
+    Denoise --> Gain["Output gain<br/>Fixed gain and peak protection"]
+    Gain --> Device(["Selected output device"])
 ```
 
 1. **Rumble filter** applies a second-order Butterworth high-pass filter to the microphone signal with a 12 dB/octave roll-off. The default cutoff is 80 Hz and can be set from 40 to 200 Hz.
-2. **Echo cancellation** uses Sonora's Rust port of WebRTC AEC3. It estimates speaker leakage from the playback reference and suppresses the echo left after adaptive subtraction. The comfort noise floor is −100 dBFS. NoiseTrim reads the selected speaker mix through WASAPI loopback on Windows and a PulseAudio-compatible sink monitor on Linux. It bypasses this stage in **Test** mode or when the reference is unavailable or points to NoiseTrim's own output. The reference stream follows capture and closes when the last listener stops. [Sonora](https://github.com/dignifiedquire/sonora)
+2. **Echo cancellation** uses LocalVQE v1.4-AEC 2.7K to align the speaker reference and subtract the estimated echo before noise reduction. This stage processes mono audio at 16 kHz, so enabling it limits the microphone bandwidth to 8 kHz. NoiseTrim reads the selected speaker mix through WASAPI loopback on Windows and a PulseAudio-compatible sink monitor on Linux. It bypasses this stage in **Test** mode or when the reference is unavailable or points to NoiseTrim's own output. The reference stream follows capture and closes when the last listener stops. [LocalVQE](https://github.com/localai-org/LocalVQE)
 3. **Noise reduction** uses DPDFNet-2 at 48 kHz. A peak-limited boost brings quiet input toward −30 dBFS RMS, and NoiseTrim reverses that boost after the denoiser's delay. **Strength** sets the attenuation limit. At 0 dB, the signal bypasses enhancement. At the 100 dB default, the model runs at full strength. Intermediate values mix in a delay-aligned copy of the input. [DPDFNet on GitHub](https://github.com/ceva-ip/DPDFNet)
-4. **Auto level** uses Sonora's WebRTC AGC2 adaptive digital controller after noise reduction. The target marker defaults to **−20 dBFS** and supports values from −40 to −10 dBFS. Targets above −14 dBFS use a small fixed boost before the limiter. AGC2 estimates speech and background noise, caps total boost at 18 dB, and adjusts adaptive gain at up to 18 dB per second. NoiseTrim saves the most recent measured boost with the microphone and target so it can resume at a similar level after relaunch. AGC2 limits boost to keep the estimated noise floor below −50 dBFS where possible. Peak protection caps the stage's output at −1 dBFS. [Sonora](https://github.com/dignifiedquire/sonora)
+4. **Output gain** ranges from **−24 to +24 dB** and defaults to **0 dB**. **Fit level** uses the louder parts of a three-second sample of the cleaned microphone to estimate speech RMS. It sets an integer gain for the selected target, which defaults to **−20 dBFS** and ranges from **−40 to −10 dBFS**. The fit allows for peaks in the sample, and the output stage protects against peaks above **−1 dBFS**.
 
-The DPDFNet-2 path has 50 ms of processing delay. Active echo cancellation adds about 9 ms of algorithmic delay. Auto level runs on the existing block and adds no lookahead. Audio devices and playback buffering can add latency.
+The DPDFNet-2 path has 50 ms of processing delay. Active echo cancellation adds 7.25 ms of processing delay, including resampling and buffering between 8 ms and 10 ms blocks. Output gain and peak protection run on the existing block and add no lookahead. Audio devices and playback buffering can add latency.
 
 On Linux and Windows x64, DPDFNet-2 uses Ceva's bundled W7A8 kernels on CPUs with AVX2 and FMA. CPUs without those instructions use the built-in Tract implementation.
 

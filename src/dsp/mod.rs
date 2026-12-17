@@ -1,12 +1,13 @@
-mod auto_gain;
 pub mod butterworth;
 mod dpdfnet;
 pub(crate) mod echo;
+mod output_gain;
 
 use anyhow::Result;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use self::{auto_gain::AutoGain, butterworth::HighPass};
+use self::{butterworth::HighPass, output_gain::OutputGain};
+pub use output_gain::{GainFit, GainFitResult};
 
 pub const RATE: usize = 48_000;
 pub const HOP: usize = 480;
@@ -16,14 +17,10 @@ pub const FULL_ATTENUATION_DB: i32 = 100;
 pub const DEFAULT_GAIN_TARGET_DBFS: i32 = -20;
 pub const MIN_GAIN_TARGET_DBFS: i32 = -40;
 pub const MAX_GAIN_TARGET_DBFS: i32 = -10;
+pub const MIN_OUTPUT_GAIN_DB: i32 = -24;
+pub const MAX_OUTPUT_GAIN_DB: i32 = 24;
 const DENOISER_RESTART_HOPS: usize = 12;
 pub type Frame = [f32; HOP];
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub struct AutoLevelGain {
-    pub target_dbfs: i32,
-    pub boost_db: f32,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,7 +31,8 @@ pub struct Params {
     pub denoise: bool,
     #[serde(deserialize_with = "deserialize_decibels::<_, FULL_ATTENUATION_DB>")]
     pub attenuation: i32,
-    pub auto_gain: bool,
+    #[serde(deserialize_with = "deserialize_decibels::<_, 0>")]
+    pub output_gain_db: i32,
     pub gain_target_dbfs: i32,
 }
 
@@ -46,7 +44,7 @@ impl Default for Params {
             cutoff: 80.0,
             denoise: true,
             attenuation: FULL_ATTENUATION_DB,
-            auto_gain: false,
+            output_gain_db: 0,
             gain_target_dbfs: DEFAULT_GAIN_TARGET_DBFS,
         }
     }
@@ -57,6 +55,9 @@ impl Params {
         let defaults = Self::default();
         self.cutoff = finite_or(self.cutoff, defaults.cutoff).clamp(40.0, 200.0);
         self.attenuation = self.attenuation.clamp(0, FULL_ATTENUATION_DB);
+        self.output_gain_db = self
+            .output_gain_db
+            .clamp(MIN_OUTPUT_GAIN_DB, MAX_OUTPUT_GAIN_DB);
         self.gain_target_dbfs = self
             .gain_target_dbfs
             .clamp(MIN_GAIN_TARGET_DBFS, MAX_GAIN_TARGET_DBFS);
@@ -144,7 +145,7 @@ pub struct Pipeline {
     denoiser: Box<dpdfnet::Denoiser>,
     denoiser_mix: f32,
     denoiser_warmup: usize,
-    auto_gain: AutoGain,
+    output_gain: OutputGain,
 }
 
 impl Pipeline {
@@ -158,7 +159,7 @@ impl Pipeline {
             denoiser: Box::new(dpdfnet::Denoiser::new()?),
             denoiser_mix: 0.0,
             denoiser_warmup: dpdfnet::DELAY_HOPS,
-            auto_gain: AutoGain::default(),
+            output_gain: OutputGain::new(params.output_gain_db),
         })
     }
 
@@ -166,16 +167,8 @@ impl Pipeline {
         DELAY_SAMPLES
     }
 
-    pub(crate) fn restore_auto_level_gain(&mut self, gain: Option<AutoLevelGain>) {
-        self.auto_gain.learned_gain = gain;
-    }
-
-    pub(crate) fn auto_level_gain(&self) -> Option<AutoLevelGain> {
-        self.auto_gain.learned_gain
-    }
-
     pub fn process(&mut self, raw: &Frame, params: Params) -> Result<(Frame, Levels)> {
-        self.process_frame(raw, params, true, |_| None)
+        self.process_frame(raw, params, true, |_| None, |_| {})
     }
 
     pub(crate) fn process_frame(
@@ -184,6 +177,7 @@ impl Pipeline {
         params: Params,
         measure: bool,
         cancel_echo: impl FnOnce(&Frame) -> Option<Frame>,
+        before_gain: impl FnOnce(&Frame),
     ) -> Result<(Frame, Levels)> {
         let params = params.sanitized();
         let mut filtered = *raw;
@@ -219,10 +213,8 @@ impl Pipeline {
             self.denoiser_warmup = DENOISER_RESTART_HOPS;
         }
 
-        let output = self
-            .auto_gain
-            .apply(&denoised, params.auto_gain, params.gain_target_dbfs)?
-            .map(|sample| sample.clamp(-1.0, 1.0));
+        before_gain(&denoised);
+        let output = self.output_gain.apply(denoised, params.output_gain_db);
 
         let levels = if measure {
             let echo_input_db = rms(&filtered);
@@ -291,11 +283,17 @@ mod tests {
         let mut expected = [0.0; HOP];
         let mut echo_input_db = 0.0;
         let (_, levels) = pipeline
-            .process_frame(&raw, params, true, |filtered| {
-                echo_input_db = rms(filtered);
-                expected = filtered.map(|sample| sample * 0.5);
-                Some(expected)
-            })
+            .process_frame(
+                &raw,
+                params,
+                true,
+                |filtered| {
+                    echo_input_db = rms(filtered);
+                    expected = filtered.map(|sample| sample * 0.5);
+                    Some(expected)
+                },
+                |_| {},
+            )
             .unwrap();
         assert!(echo_input_db < rms(&raw) - 20.0);
         assert_eq!(levels.stages[0], [echo_input_db, rms(&expected)]);

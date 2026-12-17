@@ -13,3 +13,5 @@ Linux uses fused assembly, with AVX-VNNI when the compiler and CPU support
 it. Windows uses the AVX2 intrinsics. NoiseTrim adapts the native dispatcher
 to build model 2 and keeps compiler compatibility changes for MSVC.
 The source and weights are covered by `native/LICENSE-Apache`.
+
+The native backend loads the generated initial state directly. NoiseTrim’s model tests compare that state against the pinned ONNX export.

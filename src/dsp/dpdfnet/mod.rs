@@ -79,7 +79,55 @@ pub(super) struct Denoiser {
 
 impl Denoiser {
     pub(super) fn new() -> Result<Self> {
+        let (model, initial) = Self::prepare_model()?;
+        let state_size = initial.len();
+        let mut planner = RealFftPlanner::<f32>::new();
+        let analysis = planner.plan_fft_forward(WINDOW);
+        let synthesis = planner.plan_fft_inverse(WINDOW);
+        let scratch =
+            vec![Complex32::default(); analysis.get_scratch_len().max(synthesis.get_scratch_len())];
+        let window = std::array::from_fn(|i| {
+            let phase = std::f64::consts::PI * (i as f64 + 0.5) / WINDOW as f64;
+            (std::f64::consts::FRAC_PI_2 * phase.sin().powi(2)).sin() as f32
+        });
+        Ok(Self {
+            model: Arc::new(model),
+            state: initial.clone(),
+            next_state: vec![0.0; state_size],
+            initial_state: initial.into(),
+            analysis,
+            synthesis,
+            scratch,
+            window,
+            input_history: [0.0; HOP],
+            overlap: [0.0; HOP],
+            input_power: 0.0,
+            inverse_gain: [1.0; DELAY_HOPS],
+        })
+    }
+
+    fn prepare_model() -> Result<(Model, Vec<f32>)> {
+        #[cfg(all(
+            any(target_os = "linux", target_os = "windows"),
+            target_arch = "x86_64"
+        ))]
+        if native::NativeModel::is_supported() {
+            let (model, initial) = native::NativeModel::new()?;
+            return Ok((Model::Native(std::sync::Mutex::new(model)), initial));
+        }
         let onnx = tract_onnx::onnx();
+        let (proto, initial) = Self::read_onnx(&onnx)?;
+        let model = onnx
+            .model_for_proto_model(&proto)?
+            .with_input_fact(0, f32::fact([1, 1, BINS, 2]).into())?
+            .with_input_fact(1, f32::fact([initial.len()]).into())?
+            .into_optimized()
+            .context("Optimize DPDFNet-2")?
+            .into_runnable()?;
+        Ok((Model::Tract(Box::new(model)), initial))
+    }
+
+    fn read_onnx(onnx: &tract_onnx::Onnx) -> Result<(tract_onnx::pb::ModelProto, Vec<f32>)> {
         let proto = onnx
             .proto_model_for_read(&mut Cursor::new(MODEL))
             .context("Read DPDFNet-2 ONNX")?;
@@ -114,55 +162,7 @@ impl Denoiser {
         }
         ensure!(initial.len() <= state_size, "Invalid DPDFNet-2 state size");
         initial.resize(state_size, 0.0);
-        let model = if let Some(model) = Self::accelerated_model(&initial)? {
-            model
-        } else {
-            let model = onnx
-                .model_for_proto_model(&proto)?
-                .with_input_fact(0, f32::fact([1, 1, BINS, 2]).into())?
-                .with_input_fact(1, f32::fact([state_size]).into())?
-                .into_optimized()
-                .context("Optimize DPDFNet-2")?
-                .into_runnable()?;
-            Model::Tract(Box::new(model))
-        };
-        let mut planner = RealFftPlanner::<f32>::new();
-        let analysis = planner.plan_fft_forward(WINDOW);
-        let synthesis = planner.plan_fft_inverse(WINDOW);
-        let scratch =
-            vec![Complex32::default(); analysis.get_scratch_len().max(synthesis.get_scratch_len())];
-        let window = std::array::from_fn(|i| {
-            let phase = std::f64::consts::PI * (i as f64 + 0.5) / WINDOW as f64;
-            (std::f64::consts::FRAC_PI_2 * phase.sin().powi(2)).sin() as f32
-        });
-        Ok(Self {
-            model: Arc::new(model),
-            state: initial.clone(),
-            next_state: vec![0.0; state_size],
-            initial_state: initial.into(),
-            analysis,
-            synthesis,
-            scratch,
-            window,
-            input_history: [0.0; HOP],
-            overlap: [0.0; HOP],
-            input_power: 0.0,
-            inverse_gain: [1.0; DELAY_HOPS],
-        })
-    }
-
-    fn accelerated_model(seeds: &[f32]) -> Result<Option<Model>> {
-        #[cfg(all(
-            any(target_os = "linux", target_os = "windows"),
-            target_arch = "x86_64"
-        ))]
-        if native::NativeModel::is_supported() {
-            return Ok(Some(Model::Native(std::sync::Mutex::new(
-                native::NativeModel::new(seeds)?,
-            ))));
-        }
-        let _ = seeds;
-        Ok(None)
+        Ok((proto, initial))
     }
 
     pub(super) fn reset(&mut self) {
@@ -233,5 +233,15 @@ fn selects_native_dpdfnet_on_compatible_cpus() -> Result<()> {
     let model = Denoiser::new()?;
     let supports_native = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
     assert_eq!(matches!(&*model.model, Model::Native(_)), supports_native);
+    if supports_native {
+        let (_, expected) = Denoiser::read_onnx(&tract_onnx::onnx())?;
+        assert_eq!(expected.len(), model.initial_state.len());
+        assert!(
+            expected
+                .iter()
+                .zip(model.initial_state.iter())
+                .all(|(a, b)| (a - b).abs() <= 1e-6)
+        );
+    }
     Ok(())
 }

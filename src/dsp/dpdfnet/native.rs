@@ -57,7 +57,7 @@ impl NativeModel {
         unsafe { dpdfnet_cpu_supported() != 0 }
     }
 
-    pub(super) fn new(seeds: &[f32]) -> Result<Self> {
+    pub(super) fn new() -> Result<(Self, Vec<f32>)> {
         let info = unsafe { dpdfnet_get_model_info(MODEL_ID).as_ref() }
             .context("Missing native DPDFNet-2 model")?;
         ensure!(
@@ -65,7 +65,7 @@ impl NativeModel {
                 && info.sample_rate as usize == RATE
                 && info.hop_samples as usize == HOP
                 && info.spectrum_floats == SPECTRUM_SIZE
-                && info.state_floats == seeds.len(),
+                && info.state_floats > 0,
             "Unexpected native DPDFNet-2 model dimensions"
         );
         ensure!(
@@ -90,20 +90,16 @@ impl NativeModel {
             unsafe { dpdfnet_init_state(MODEL_ID, native_seeds.as_mut_ptr()) } == 0,
             "Read native DPDFNet-2 initial state"
         );
-        ensure!(
-            native_seeds
-                .iter()
-                .zip(seeds)
-                .all(|(a, b)| (a - b).abs() <= 1e-6),
-            "Native DPDFNet-2 seeds differ from the ONNX export"
-        );
         let model =
             NonNull::new(unsafe { dpdfnet_create(MODEL_ID, weights.as_ptr(), weights.len()) })
                 .context("Create native DPDFNet-2 model")?;
-        Ok(Self {
-            model,
-            state_size: info.state_floats,
-        })
+        Ok((
+            Self {
+                model,
+                state_size: info.state_floats,
+            },
+            native_seeds,
+        ))
     }
 
     pub(super) fn run(

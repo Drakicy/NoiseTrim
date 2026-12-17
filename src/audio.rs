@@ -11,7 +11,7 @@ mod wasapi;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -30,7 +30,10 @@ use serde::{Deserialize, Serialize};
 use playback_queue::{LateAudio, PlaybackQueue};
 
 use crate::{
-    dsp::{AutoLevelGain, FLOOR_DB, Frame, HOP, Levels, Params, Pipeline, RATE, db_from_power},
+    dsp::{
+        FLOOR_DB, Frame, GainFit, GainFitResult, HOP, Levels, MAX_GAIN_TARGET_DBFS,
+        MIN_GAIN_TARGET_DBFS, Params, Pipeline, RATE, db_from_power,
+    },
     resample::{Converter, Drift},
 };
 
@@ -259,7 +262,8 @@ struct Controls {
     flags: AtomicU32,
     cutoff: AtomicU32,
     attenuation: AtomicI32,
-    gain_target_dbfs: AtomicI32,
+    output_gain_db: AtomicI32,
+    fit_target_dbfs: AtomicI32,
 }
 
 impl Controls {
@@ -268,7 +272,8 @@ impl Controls {
             flags: AtomicU32::new(0),
             cutoff: AtomicU32::new(0),
             attenuation: AtomicI32::new(0),
-            gain_target_dbfs: AtomicI32::new(0),
+            output_gain_db: AtomicI32::new(0),
+            fit_target_dbfs: AtomicI32::new(0),
         };
         controls.store(params);
         controls
@@ -278,14 +283,12 @@ impl Controls {
         self.flags.store(
             u32::from(params.high_pass)
                 | (u32::from(params.denoise) << 1)
-                | (u32::from(params.echo_cancel) << 2)
-                | (u32::from(params.auto_gain) << 3),
+                | (u32::from(params.echo_cancel) << 2),
             Relaxed,
         );
         self.cutoff.store(params.cutoff.to_bits(), Relaxed);
         self.attenuation.store(params.attenuation, Relaxed);
-        self.gain_target_dbfs
-            .store(params.gain_target_dbfs, Relaxed);
+        self.output_gain_db.store(params.output_gain_db, Relaxed);
     }
 
     fn load(&self) -> Params {
@@ -294,10 +297,10 @@ impl Controls {
             high_pass: flags & 1 != 0,
             denoise: flags & 2 != 0,
             echo_cancel: flags & 4 != 0,
-            auto_gain: flags & 8 != 0,
             cutoff: f32::from_bits(self.cutoff.load(Relaxed)),
             attenuation: self.attenuation.load(Relaxed),
-            gain_target_dbfs: self.gain_target_dbfs.load(Relaxed),
+            output_gain_db: self.output_gain_db.load(Relaxed),
+            ..Params::default()
         }
     }
 }
@@ -305,7 +308,6 @@ impl Controls {
 struct Meters {
     enabled: AtomicBool,
     output: AtomicU32,
-    auto_level_gain: AtomicU64,
     echo_reference_ready: AtomicBool,
     underruns: AtomicU32,
     input_dropped: AtomicU32,
@@ -321,7 +323,6 @@ impl Meters {
         Self {
             enabled: AtomicBool::new(true),
             output: AtomicU32::new(FLOOR_DB.to_bits()),
-            auto_level_gain: AtomicU64::new(0),
             echo_reference_ready: AtomicBool::new(false),
             underruns: AtomicU32::new(0),
             input_dropped: AtomicU32::new(0),
@@ -331,21 +332,6 @@ impl Meters {
             playback_frames: AtomicU32::new(0),
             capture_frames: AtomicU32::new(0),
         }
-    }
-
-    fn store_auto_level_gain(&self, gain: AutoLevelGain) {
-        // Publish the target and its measured boost together.
-        let packed =
-            (u64::from(gain.target_dbfs as u32) << 32) | u64::from(gain.boost_db.to_bits());
-        self.auto_level_gain.store(packed, Relaxed);
-    }
-
-    fn auto_level_gain(&self) -> Option<AutoLevelGain> {
-        let packed = self.auto_level_gain.load(Relaxed);
-        (packed != 0).then(|| AutoLevelGain {
-            target_dbfs: (packed >> 32) as i32,
-            boost_db: f32::from_bits(packed as u32),
-        })
     }
 }
 
@@ -362,6 +348,7 @@ pub struct Session {
     controls: Arc<Controls>,
     meters: Arc<Meters>,
     messages: Receiver<Message>,
+    gain_fit_result: Option<GainFitResult>,
     pub levels: Consumer<Levels>,
     pub state: State,
     pub error: Option<String>,
@@ -402,7 +389,7 @@ impl Session {
         params: Params,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        Self::start_with_saved_gain(input, Some(route), listener, speaker, params, None, wake_ui)
+        Self::start_routed(input, Some(route), listener, speaker, params, wake_ui)
     }
 
     pub fn start_listening(
@@ -410,24 +397,15 @@ impl Session {
         params: Params,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        Self::start_with_saved_gain(
-            input,
-            None,
-            Listener::Continuous,
-            None,
-            params,
-            None,
-            wake_ui,
-        )
+        Self::start_routed(input, None, Listener::Continuous, None, params, wake_ui)
     }
 
-    pub fn start_with_saved_gain(
+    pub fn start_routed(
         input: String,
         route: Option<Route>,
         listener: Listener,
         speaker: Option<String>,
         params: Params,
-        saved_gain: Option<AutoLevelGain>,
         wake_ui: impl Fn() + Send + 'static,
     ) -> Result<Self> {
         if let Listener::Device(listener) = &listener {
@@ -443,9 +421,6 @@ impl Session {
         let stop = Arc::new(AtomicBool::new(false));
         let controls = Arc::new(Controls::new(params));
         let meters = Arc::new(Meters::new());
-        if let Some(gain) = saved_gain {
-            meters.store_auto_level_gain(gain);
-        }
         let (notify, messages) = mpsc::channel();
         let (telemetry, levels) = RingBuffer::new(120);
         let worker = Worker {
@@ -475,6 +450,7 @@ impl Session {
             controls,
             meters,
             messages,
+            gain_fit_result: None,
             levels,
             state: State::Starting,
             error: None,
@@ -502,6 +478,10 @@ impl Session {
                     self.error = Some(error);
                 }
                 Message::Failure(_) => {}
+                Message::GainFit(result) if !self.stop.load(Relaxed) => {
+                    self.gain_fit_result = Some(result);
+                }
+                Message::GainFit(_) => {}
             }
         }
     }
@@ -514,8 +494,19 @@ impl Session {
         f32::from_bits(self.meters.output.load(Relaxed))
     }
 
-    pub fn auto_level_gain(&self) -> Option<AutoLevelGain> {
-        self.meters.auto_level_gain()
+    pub fn request_gain_fit(&self, target_dbfs: i32) -> bool {
+        if self.state != State::Running || self.stop.load(Relaxed) {
+            return false;
+        }
+        self.controls.fit_target_dbfs.store(
+            target_dbfs.clamp(MIN_GAIN_TARGET_DBFS, MAX_GAIN_TARGET_DBFS),
+            Relaxed,
+        );
+        true
+    }
+
+    pub fn take_gain_fit_result(&mut self) -> Option<GainFitResult> {
+        self.gain_fit_result.take()
     }
 
     pub fn set_metering(&self, enabled: bool) {
@@ -557,6 +548,7 @@ impl Drop for Session {
 enum Message {
     State(State),
     Failure(String),
+    GainFit(GainFitResult),
 }
 
 struct Worker {
@@ -706,7 +698,12 @@ impl Worker {
                 check_at = now + interval;
             }
 
+            let fit_target_dbfs = self.controls.fit_target_dbfs.swap(0, Relaxed);
             if let Some(streams) = &mut active {
+                if fit_target_dbfs != 0 {
+                    streams.capture.gain_fit = Some(GainFit::new(fit_target_dbfs));
+                }
+                let mut fitted = None;
                 let processed = streams.check(&self.meters, now).and_then(|()| {
                     streams.echo.update(
                         params.echo_cancel && !matches!(routing, Routing::DefaultOutput),
@@ -719,6 +716,7 @@ impl Worker {
                         &self.meters,
                         &mut self.telemetry,
                         &mut streams.echo,
+                        &mut fitted,
                         |audio| streams.output.write(audio),
                     );
                     self.meters
@@ -726,6 +724,9 @@ impl Worker {
                         .store(streams.echo.ready(), Relaxed);
                     result
                 });
+                if let Some(result) = fitted {
+                    self.report(Message::GainFit(result));
+                }
                 match processed {
                     Ok(true) => {
                         *retry_delay = FIRST_RETRY;
@@ -753,8 +754,7 @@ impl Worker {
 
     fn open_streams(&self, input: &str, routing: &Routing, template: &Pipeline) -> Result<Streams> {
         let input = device(input, true).context("Find the selected microphone")?;
-        let mut pipeline = template.clone();
-        pipeline.restore_auto_level_gain(self.meters.auto_level_gain());
+        let pipeline = template.clone();
         let echo = echo_reference::EchoReference::default();
         #[cfg(native_pipewire)]
         if let Routing::Native(source) = routing {
@@ -1102,6 +1102,7 @@ struct Active {
     input: Consumer<f32>,
     errors: Receiver<anyhow::Error>,
     pipeline: Pipeline,
+    gain_fit: Option<GainFit>,
     input_converter: Option<Converter>,
     input_buffer: Vec<f32>,
     frame: Frame,
@@ -1141,6 +1142,7 @@ impl Active {
             input: capture_rx,
             errors,
             pipeline,
+            gain_fit: None,
             input_converter,
             input_buffer: vec![0.0; input_chunk],
             frame: [0.0; HOP],
@@ -1166,6 +1168,7 @@ impl Active {
             input: capture_rx,
             errors,
             pipeline,
+            gain_fit: None,
             input_converter: None,
             input_buffer: vec![0.0; HOP],
             frame: [0.0; HOP],
@@ -1181,6 +1184,7 @@ impl Active {
         meters: &Meters,
         telemetry: &mut Producer<Levels>,
         echo: &mut echo_reference::EchoReference,
+        fitted: &mut Option<GainFitResult>,
         mut send: impl FnMut(&Frame) -> Result<()>,
     ) -> Result<bool> {
         if let Ok(error) = self.errors.try_recv() {
@@ -1216,17 +1220,20 @@ impl Active {
             if self.fill == HOP {
                 self.hop_count = (self.hop_count + 1) % 5;
                 let measure = self.hop_count == 0 && meters.enabled.load(Relaxed);
-                let (audio, levels) =
-                    self.pipeline
-                        .process_frame(&self.frame, params, measure, |filtered| {
-                            echo.process(filtered)
-                        })?;
-                if self.hop_count == 0
-                    && params.auto_gain
-                    && let Some(gain) = self.pipeline.auto_level_gain()
-                {
-                    meters.store_auto_level_gain(gain);
-                }
+                let (audio, levels) = self.pipeline.process_frame(
+                    &self.frame,
+                    params,
+                    measure,
+                    |filtered| echo.process(filtered),
+                    |cleaned| {
+                        if let Some(result) =
+                            self.gain_fit.as_mut().and_then(|fit| fit.push(cleaned))
+                        {
+                            self.gain_fit = None;
+                            *fitted = Some(result);
+                        }
+                    },
+                )?;
                 self.fill = 0;
                 send(&audio)?;
                 if measure {

@@ -247,13 +247,12 @@ fn noise_reduction_improves_the_paired_recordings() {
 }
 
 #[test]
-fn auto_gain_levels_quiet_speech() {
+fn fixed_output_gain_boosts_quiet_speech() {
     let dry = bypass();
     let leveled = Params {
-        auto_gain: true,
+        output_gain_db: 10,
         ..dry
     };
-    assert_eq!(leveled.gain_target_dbfs, -20);
     for pair in &PAIRS {
         let (clean, _) = pair.audio();
         let clean = &clean[pair.onset_ms * SAMPLES_PER_MS..];
@@ -265,11 +264,10 @@ fn auto_gain_levels_quiet_speech() {
             .map(|sample| sample * quiet_gain)
             .collect();
         let output = run(&input, leveled);
-        let settled = RATE * 4..input.len();
-        let change = db_ratio(energy(&output[settled.clone()]), energy(&input[settled]));
+        let change = db_ratio(energy(&output), energy(&input));
         eprintln!("{}: quiet speech {change:+.1} dB", pair.name);
         assert!(
-            change > 3.0 && change <= 18.1,
+            (change - 10.0).abs() < 0.1,
             "{}: {change:+.1} dB",
             pair.name
         );

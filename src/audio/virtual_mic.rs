@@ -512,7 +512,7 @@ mod tests {
     use super::*;
     use crate::{
         audio::{Route, Session, State, find_device},
-        dsp::Params,
+        dsp::{GainFitResult, Params},
     };
 
     fn wait_for(mut condition: impl FnMut() -> Result<bool>) -> Result<()> {
@@ -533,10 +533,7 @@ mod tests {
         let mut server = Control::connect()?;
         let sink_name = "noisetrim_recovery_test";
         let sink_args = format!("sink_name={sink_name} rate=48000 channels=1 channel_map=mono");
-        let params = Params {
-            auto_gain: false,
-            ..Params::default()
-        };
+        let params = Params::default();
         let mut session = Session::start(
             input,
             Route::Hardware(format!("pulseaudio:{sink_name}")),
@@ -716,7 +713,7 @@ mod tests {
         );
 
         let without_gain = Params {
-            auto_gain: false,
+            output_gain_db: 0,
             ..params
         };
         let mut session = Session::start_listening(input, without_gain, || {})?;
@@ -728,10 +725,10 @@ mod tests {
                 && playback_count()? == 1
                 && session.output_db() > -48.0)
         })
-        .context("Start local playback with Auto gain off")?;
+        .context("Start local playback at unity gain")?;
         while session.levels.pop().is_ok() {}
         let with_gain = Params {
-            auto_gain: true,
+            output_gain_db: 6,
             ..params
         };
         wait_for(|| {
@@ -742,7 +739,34 @@ mod tests {
                 && playback_count()? == 1
                 && session.levels.pop().is_ok())
         })
-        .context("Enable Auto gain while local playback is running")?;
+        .context("Change output gain while local playback is running")?;
+        ensure!(
+            session.request_gain_fit(-35),
+            "Could not start fitting output gain"
+        );
+        let mut fitted_gain = None;
+        wait_for(|| {
+            session.update(with_gain);
+            ensure!(
+                session.state == State::Running,
+                "Test playback stopped during fitting"
+            );
+            fitted_gain = session.take_gain_fit_result();
+            Ok(fitted_gain.is_some())
+        })
+        .context("Measure the speech fixture through local playback")?;
+        let Some(GainFitResult::Fitted { gain_db, .. }) = fitted_gain else {
+            bail!("The speech fixture did not produce a gain: {fitted_gain:?}");
+        };
+        ensure!(
+            gain_db < 0,
+            "Expected the fit to attenuate speech, got {gain_db} dB"
+        );
+        let fitted = Params {
+            output_gain_db: gain_db,
+            ..with_gain
+        };
+        session.update(fitted);
         let sources: Vec<SourceInfo> = server.list(Command::GetSourceInfoList)?;
         ensure!(
             sources
@@ -761,7 +785,7 @@ mod tests {
         ensure!(capture_count()? == 1 && playback_count()? == 1);
         session.stop();
         wait_for(|| {
-            session.update(with_gain);
+            session.update(fitted);
             Ok(session.is_finished() && capture_count()? == 0 && playback_count()? == 0)
         })?;
         Ok(())

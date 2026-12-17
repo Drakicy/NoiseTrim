@@ -1,115 +1,233 @@
-use anyhow::{Result, anyhow};
-use sonora::config::{EchoCanceller, EchoCanceller3Config};
-use sonora::{AudioProcessing, Config, StreamConfig};
+#[path = "localvqe/resample.rs"]
+mod resample;
 
-use super::{Frame, HOP, RATE};
+use std::{collections::VecDeque, ffi::c_void, ptr::NonNull};
 
-const COMFORT_NOISE_FLOOR_DBFS: f32 = -100.0;
+use anyhow::{Context, Result, ensure};
+
+use self::resample::{Downsample, Upsample};
+use super::{Frame, HOP};
+
+const BLOCK: usize = 128;
+const MODEL_INPUT: usize = HOP / 3;
+// The 160-sample capture chunks and 128-sample model blocks leave remainders
+// that are multiples of 32. Reserve the largest remainder at 48 kHz.
+const QUEUE_DELAY: usize = (BLOCK - 32) * 3;
+
+unsafe extern "C" {
+    fn noisetrim_localvqe_create() -> *mut c_void;
+    fn noisetrim_localvqe_destroy(engine: *mut c_void);
+    fn noisetrim_localvqe_process(
+        engine: *mut c_void,
+        microphone: *const f32,
+        speaker: *const f32,
+        output: *mut f32,
+    ) -> i32;
+}
+
+struct Model(NonNull<c_void>);
+
+impl Model {
+    fn new() -> Result<Self> {
+        // SAFETY: the native constructor takes no inputs and returns an owned
+        // context or null on allocation failure.
+        NonNull::new(unsafe { noisetrim_localvqe_create() })
+            .map(Self)
+            .context("Initialize LocalVQE echo cancellation")
+    }
+
+    fn process(
+        &mut self,
+        microphone: &[f32; BLOCK],
+        speaker: &[f32; BLOCK],
+    ) -> Result<[f32; BLOCK]> {
+        let mut output = [0.0; BLOCK];
+        // SAFETY: the context is live and exclusively borrowed. Each pointer
+        // refers to a distinct buffer of one native block.
+        let status = unsafe {
+            noisetrim_localvqe_process(
+                self.0.as_ptr(),
+                microphone.as_ptr(),
+                speaker.as_ptr(),
+                output.as_mut_ptr(),
+            )
+        };
+        ensure!(
+            status == 0 && output.iter().all(|sample| sample.is_finite()),
+            "LocalVQE could not process the microphone block"
+        );
+        Ok(output)
+    }
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper owns the context and frees it once.
+        unsafe { noisetrim_localvqe_destroy(self.0.as_ptr()) };
+    }
+}
 
 pub(crate) struct EchoCancellation {
-    engine: AudioProcessing,
-    channels: usize,
-    render_output: [Frame; 2],
+    model: Model,
+    stereo: bool,
+    microphone: Downsample,
+    speaker: Downsample,
+    output: Upsample,
+    microphone_queue: VecDeque<f32>,
+    speaker_queue: VecDeque<f32>,
+    output_queue: VecDeque<f32>,
 }
 
 impl EchoCancellation {
-    pub(crate) fn new(channels: u16) -> Self {
-        let config = Config {
-            echo_canceller: Some(EchoCanceller {
-                enforce_high_pass_filtering: false,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        // Sonora accepts one custom preset, so start with its defaults for the render format.
-        let mut aec_config = if channels > 1 {
-            EchoCanceller3Config::create_default_multichannel_config()
-        } else {
-            EchoCanceller3Config::default()
-        };
-        aec_config.comfort_noise.noise_floor_dbfs = COMFORT_NOISE_FLOOR_DBFS;
-        let engine = AudioProcessing::builder()
-            .config(config)
-            .echo_canceller3_config(aec_config)
-            .capture_config(StreamConfig::new(RATE as u32, 1))
-            .render_config(StreamConfig::new(RATE as u32, channels))
-            .build();
-        Self {
-            engine,
-            channels: usize::from(channels),
-            render_output: [[0.0; HOP]; 2],
-        }
+    pub(crate) fn new(channels: u16) -> Result<Self> {
+        ensure!(
+            matches!(channels, 1 | 2),
+            "LocalVQE expects a mono or stereo reference"
+        );
+        let mut output_queue = VecDeque::with_capacity(HOP + QUEUE_DELAY);
+        output_queue.resize(QUEUE_DELAY, 0.0);
+        Ok(Self {
+            model: Model::new()?,
+            stereo: channels == 2,
+            microphone: Downsample::default(),
+            speaker: Downsample::default(),
+            output: Upsample::default(),
+            microphone_queue: VecDeque::with_capacity(BLOCK + MODEL_INPUT),
+            speaker_queue: VecDeque::with_capacity(BLOCK + MODEL_INPUT),
+            output_queue,
+        })
     }
 
     pub(crate) fn process(&mut self, reference: &[Frame; 2], mic: &Frame) -> Result<Frame> {
-        let render: [&[f32]; 2] = [&reference[0], &reference[1]];
-        let [left, right] = &mut self.render_output;
-        let mut render_out: [&mut [f32]; 2] = [left, right];
-        self.engine
-            .process_render_f32(&render[..self.channels], &mut render_out[..self.channels])
-            .map_err(|error| anyhow!("Feed the echo reference: {error:?}"))?;
-        self.engine
-            .set_stream_delay_ms(0)
-            .map_err(|error| anyhow!("Set the echo reference timing: {error:?}"))?;
-        let mut cleaned = [0.0; HOP];
-        self.engine
-            .process_capture_f32(&[mic], &mut [&mut cleaned])
-            .map_err(|error| anyhow!("Cancel microphone echo: {error:?}"))?;
-        Ok(cleaned)
+        let mono = if self.stereo {
+            std::array::from_fn(|i| (reference[0][i] + reference[1][i]) * 0.5)
+        } else {
+            reference[0]
+        };
+        self.microphone_queue.extend(self.microphone.run(mic));
+        self.speaker_queue.extend(self.speaker.run(&mono));
+        while self.microphone_queue.len() >= BLOCK {
+            let mut microphone = [0.0; BLOCK];
+            let mut speaker = [0.0; BLOCK];
+            for (dst, sample) in microphone
+                .iter_mut()
+                .zip(self.microphone_queue.drain(..BLOCK))
+            {
+                *dst = sample;
+            }
+            for (dst, sample) in speaker.iter_mut().zip(self.speaker_queue.drain(..BLOCK)) {
+                *dst = sample;
+            }
+            let next = self.model.process(&microphone, &speaker)?;
+            self.output
+                .run(&next, |sample| self.output_queue.push_back(sample));
+        }
+        ensure!(
+            self.output_queue.len() >= HOP,
+            "LocalVQE output frame underflow"
+        );
+        let mut output = [0.0; HOP];
+        for (dst, sample) in output.iter_mut().zip(self.output_queue.drain(..HOP)) {
+            *dst = sample;
+        }
+        Ok(output)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
+    use crate::dsp::RATE;
 
     #[test]
-    fn speaker_reference_reduces_echo_and_preserves_local_speech() {
-        let speech: Vec<_> = hound::WavReader::new(std::io::Cursor::new(include_bytes!(
-            "../../tests/fixtures/speech.wav"
-        )))
-        .unwrap()
-        .into_samples::<i16>()
-        .map(|sample| f32::from(sample.unwrap()) / 32768.0)
-        .collect();
-        let mut echo = EchoCancellation::new(1);
-        let mut input_power = 0.0f64;
-        let mut residual_power = 0.0f64;
-        let mut speech_power = 0.0f64;
-        let mut cleaned_power = 0.0f64;
-        let delay = 2_880;
-        for hop in 0..700 {
-            let speaker = |i: usize| {
-                if i < 500 * HOP {
-                    speech[i % speech.len()] * 0.65
-                } else {
-                    0.0
-                }
-            };
-            let reference = std::array::from_fn(|i| speaker(hop * HOP + i));
-            let mic = std::array::from_fn(|i| {
-                let index = hop * HOP + i;
-                let leakage = index.checked_sub(delay).map_or(0.0, |j| speaker(j) * 0.35);
-                if hop >= 500 {
-                    leakage + speech[(index + 7_000) % speech.len()] * 0.2
-                } else {
-                    leakage
-                }
-            });
-            let cleaned = echo.process(&[reference, [0.0; HOP]], &mic).unwrap();
-            if (300..490).contains(&hop) {
-                input_power += mic.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
-                residual_power += cleaned.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
+    fn keeps_fixed_latency_across_the_capture_and_model_cadences() {
+        let mut aec = EchoCancellation::new(2).unwrap();
+        let mut output = Vec::new();
+        for hop in 0..16 {
+            let mut microphone = [0.0; HOP];
+            if hop == 1 {
+                microphone[0] = 0.5;
             }
-            if hop >= 580 {
-                speech_power += mic.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
-                cleaned_power += cleaned.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
-            }
+            output.extend(aec.process(&[[0.0; HOP]; 2], &microphone).unwrap());
         }
-        let attenuation = 10.0 * (input_power / residual_power).log10();
-        let speech_change = 10.0 * (cleaned_power / speech_power).log10();
-        eprintln!("AEC echo attenuation {attenuation:.1} dB, local speech {speech_change:+.1} dB");
-        assert!(attenuation > 10.0);
-        assert!(speech_change > -3.0);
+        let peak = output
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+            .unwrap()
+            .0;
+        assert_eq!(peak - HOP, 348);
+    }
+
+    fn power(samples: &[f32]) -> f64 {
+        samples
+            .iter()
+            .map(|&sample| f64::from(sample).powi(2))
+            .sum()
+    }
+
+    fn speech(bytes: &[u8], dbfs: f64) -> Vec<f32> {
+        let mut samples: Vec<_> = hound::WavReader::new(Cursor::new(bytes))
+            .unwrap()
+            .into_samples::<i16>()
+            .map(|sample| f32::from(sample.unwrap()) / 32768.0)
+            .collect();
+        let rms = (power(&samples) / samples.len() as f64).sqrt();
+        let gain = (10.0_f64.powf(dbfs / 20.0) / rms) as f32;
+        samples.iter_mut().for_each(|sample| *sample *= gain);
+        samples
+    }
+
+    #[test]
+    fn reduces_echo_without_erasing_quiet_overlapping_speech() {
+        let local = speech(
+            include_bytes!("../../tests/fixtures/voicebank/clean/p257_009.wav"),
+            -40.0,
+        );
+        let far = speech(
+            include_bytes!("../../tests/fixtures/voicebank/clean/p226_004.wav"),
+            -16.0,
+        );
+        let mut aec = EchoCancellation::new(1).unwrap();
+        let len = 11 * RATE;
+        let reference: Vec<_> = (0..len).map(|i| far[i % far.len()]).collect();
+        let voice: Vec<_> = (0..len)
+            .map(|i| {
+                i.checked_sub(6 * RATE)
+                    .map_or(0.0, |j| local[j % local.len()])
+            })
+            .collect();
+        let mut capture = Vec::with_capacity(len);
+        let mut output = Vec::with_capacity(len);
+        for (hop, far) in reference.as_chunks::<HOP>().0.iter().enumerate() {
+            let microphone = std::array::from_fn(|i| {
+                let i = hop * HOP + i;
+                let echo = i.checked_sub(2016).map_or(0.0, |j| reference[j] * 0.28)
+                    + i.checked_sub(2736).map_or(0.0, |j| reference[j] * 0.1);
+                voice[i] + echo
+            });
+            capture.extend(microphone);
+            output.extend(aec.process(&[*far, [0.0; HOP]], &microphone).unwrap());
+        }
+        let delay = 348;
+        let echo_loss = 10.0
+            * (power(&capture[4 * RATE..6 * RATE])
+                / power(&output[4 * RATE + delay..6 * RATE + delay]))
+            .log10();
+        let local = &voice[7 * RATE..10 * RATE];
+        let cleaned = &output[7 * RATE + delay..10 * RATE + delay];
+        let projection: f64 = local
+            .iter()
+            .zip(cleaned)
+            .map(|(&dry, &wet)| f64::from(dry) * f64::from(wet))
+            .sum();
+        let voice_gain = 20.0 * (projection / power(local)).abs().log10();
+        eprintln!(
+            "LocalVQE 2.7K: {echo_loss:.1} dB echo reduction and {voice_gain:+.1} dB local speech gain"
+        );
+        assert!(echo_loss > 8.0);
+        assert!(voice_gain > -3.0);
     }
 }
