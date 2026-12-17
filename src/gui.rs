@@ -1602,7 +1602,13 @@ mod tests {
                 ..current.params
             }
             .sanitized();
-            assert_eq!(capped.gain_target_dbfs, -30);
+            assert_eq!(capped.gain_target_dbfs, -40);
+            let capped = Params {
+                gain_target_dbfs: 0,
+                ..current.params
+            }
+            .sanitized();
+            assert_eq!(capped.gain_target_dbfs, -10);
         }
     }
 

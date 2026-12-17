@@ -1,13 +1,14 @@
 use anyhow::{Context, Result};
 use sonora::{
     AudioProcessing, Config, StreamConfig,
-    config::{AdaptiveDigital, GainController2},
+    config::{AdaptiveDigital, FixedDigital, GainController2},
 };
 
 use super::{AutoLevelGain, Frame, HOP, RATE, blend, mean_power};
 
 const MAX_BOOST_DB: f32 = 18.0;
 const MAX_GAIN_CHANGE_DB_PER_SECOND: f32 = 18.0;
+const MAX_OUTPUT_NOISE_DBFS: f32 = -50.0;
 const SPEECH_CREST_DB: f32 = 14.0;
 const PEAK_CEILING_DBFS: f32 = -1.0;
 const PEAK_CEILING: f32 = 0.891_250_9;
@@ -127,17 +128,25 @@ impl Agc2 {
     }
 }
 
-fn agc2_config(target_dbfs: i32, initial_gain_db: f32) -> Config {
+fn agc2_config(target_dbfs: i32, initial_boost_db: f32) -> Config {
+    // Targets above zero adaptive headroom use fixed gain before Sonora's limiter.
+    let headroom_db = -target_dbfs as f32 - SPEECH_CREST_DB;
+    let fixed_gain_db = (-headroom_db).max(0.0);
+    let max_adaptive_gain_db = MAX_BOOST_DB - fixed_gain_db;
     Config {
         gain_controller2: Some(GainController2 {
             adaptive_digital: Some(AdaptiveDigital {
                 // AGC2's saturation protector estimates crest factor separately.
-                headroom_db: (-target_dbfs as f32 - SPEECH_CREST_DB).max(0.0),
-                max_gain_db: MAX_BOOST_DB,
-                initial_gain_db,
+                headroom_db: headroom_db.max(0.0),
+                max_gain_db: max_adaptive_gain_db,
+                initial_gain_db: (initial_boost_db - fixed_gain_db)
+                    .clamp(0.0, max_adaptive_gain_db),
                 max_gain_change_db_per_second: MAX_GAIN_CHANGE_DB_PER_SECOND,
-                ..AdaptiveDigital::default()
+                max_output_noise_level_dbfs: MAX_OUTPUT_NOISE_DBFS - fixed_gain_db,
             }),
+            fixed_digital: FixedDigital {
+                gain_db: fixed_gain_db,
+            },
             ..GainController2::default()
         }),
         ..Config::default()
@@ -147,6 +156,30 @@ fn agc2_config(target_dbfs: i32, initial_gain_db: f32) -> Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upper_target_adds_gain_within_the_total_boost_cap() {
+        let config = agc2_config(-10, 18.0).gain_controller2.unwrap();
+        let adaptive = config.adaptive_digital.unwrap();
+        assert_eq!(
+            adaptive.initial_gain_db + config.fixed_digital.gain_db,
+            18.0
+        );
+        assert_eq!(adaptive.max_gain_db + config.fixed_digital.gain_db, 18.0);
+        assert_eq!(
+            adaptive.max_output_noise_level_dbfs + config.fixed_digital.gain_db,
+            -50.0
+        );
+
+        let input = [0.02; HOP];
+        let at_minus_14 = Agc2::new(-14, 0.0).process(&input).unwrap();
+        let at_minus_10 = Agc2::new(-10, 0.0).process(&input).unwrap();
+        let difference = super::super::rms(&at_minus_10) - super::super::rms(&at_minus_14);
+        assert!(
+            (difference - 4.0).abs() < 0.1,
+            "target difference: {difference:.2} dB"
+        );
+    }
 
     #[test]
     fn saved_boost_is_used_on_the_next_session() {

@@ -14,8 +14,8 @@ pub const DELAY_SAMPLES: usize = dpdfnet::DELAY_HOPS * HOP;
 pub const FLOOR_DB: f32 = -100.0;
 pub const FULL_ATTENUATION_DB: i32 = 100;
 pub const DEFAULT_GAIN_TARGET_DBFS: i32 = -20;
-pub const MIN_GAIN_TARGET_DBFS: i32 = -30;
-pub const MAX_GAIN_TARGET_DBFS: i32 = -14;
+pub const MIN_GAIN_TARGET_DBFS: i32 = -40;
+pub const MAX_GAIN_TARGET_DBFS: i32 = -10;
 const DENOISER_RESTART_HOPS: usize = 12;
 pub type Frame = [f32; HOP];
 
