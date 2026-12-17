@@ -58,11 +58,12 @@ fn main() -> eframe::Result<()> {
         eprintln!("Update the login startup command: {error:#}");
     }
 
-    // Use the previous settings file on upgrades until a NoiseTrim file exists.
-    let previous_settings = eframe::storage_dir("mic-cleaner")
-        .map(|dir| dir.join("app.ron"))
-        .filter(|file| file.is_file());
-    let has_settings = data_dir.join("app.ron").is_file();
+    let persistence_path = eframe::storage_dir("mic-cleaner").and_then(|previous_dir| {
+        let error = migrate_settings(&previous_dir, &data_dir).err()?;
+        eprintln!("Migrate Mic Cleaner preferences: {error:#}");
+        let previous_settings = previous_dir.join("app.ron");
+        previous_settings.is_file().then_some(previous_settings)
+    });
     let icon = Arc::new(
         icon_data::from_png_bytes(include_bytes!("../assets/noisetrim.png"))
             .expect("Decode the bundled NoiseTrim icon"),
@@ -80,16 +81,31 @@ fn main() -> eframe::Result<()> {
                 .with_maximize_button(false),
             #[cfg(target_os = "linux")]
             event_loop_builder: Some(Box::new(tray::enable_window_hiding)),
-            persistence_path: if has_settings {
-                None
-            } else {
-                previous_settings
-            },
+            persistence_path,
             persist_window: false,
             ..Default::default()
         },
         Box::new(move |cc| Ok(Box::new(NoiseTrim::new(cc, &icon, start_in_tray, reopen)))),
     )
+}
+
+fn migrate_settings(previous_dir: &Path, data_dir: &Path) -> io::Result<()> {
+    let destination = data_dir.join("app.ron");
+    if destination.try_exists()? {
+        return Ok(());
+    }
+    let mut previous = match File::open(previous_dir.join("app.ron")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut settings = tempfile::NamedTempFile::new_in(data_dir)?;
+    io::copy(&mut previous, &mut settings)?;
+    match settings.persist_noclobber(destination) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error),
+    }
 }
 
 fn claim_instance(data_dir: &Path) -> io::Result<Option<File>> {
@@ -119,6 +135,24 @@ mod tests {
         assert!(claim_instance(directory.path())?.is_none());
         drop(held);
         assert!(claim_instance(directory.path())?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn migration_copies_legacy_settings_once() -> io::Result<()> {
+        let previous = tempfile::tempdir()?;
+        let current = tempfile::tempdir()?;
+        migrate_settings(previous.path(), current.path())?;
+        let source = previous.path().join("app.ron");
+        let destination = current.path().join("app.ron");
+        assert!(!destination.exists());
+        fs::write(&source, "legacy settings")?;
+        migrate_settings(previous.path(), current.path())?;
+        assert_eq!(fs::read_to_string(&destination)?, "legacy settings");
+        fs::write(&destination, "updated settings")?;
+        migrate_settings(previous.path(), current.path())?;
+        assert_eq!(fs::read_to_string(&destination)?, "updated settings");
+        assert_eq!(fs::read_to_string(&source)?, "legacy settings");
         Ok(())
     }
 }

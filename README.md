@@ -51,7 +51,7 @@ On Linux, choose **NoiseTrim Microphone** as the output in NoiseTrim and as the 
 
 NoiseTrim automatically watches **NoiseTrim Microphone** on Linux. On Windows, selecting an output saves its paired recording endpoint under **Listener device** when the software audio adapter exposes exactly one playback endpoint and one recording endpoint. With a match, NoiseTrim opens capture and playback when an app starts recording and releases both when the last recorder stops. Without a selected listener, NoiseTrim processes continuously while **On**. Choose a recording device under **Listener device** to override detection.
 
-For an external output on Linux, choose its paired recording device as the **Listener device**, or choose **None** to process continuously while **On**.
+For an external output, choose its paired recording device as the **Listener device**, or choose **None** to process continuously while **On**.
 
 If a selected audio device disconnects, NoiseTrim retries the same device in the background and resumes when the route is available.
 

@@ -658,7 +658,7 @@ impl NoiseTrim {
         let help = if built_in {
             "NoiseTrim opens the microphone when another app records from it."
         } else if cfg!(target_os = "windows") {
-            "Choose the recording device your other app uses. Selecting an output fills this in when there is a unique pair."
+            "Choose the recording device your other app uses. NoiseTrim detects a unique pair. Choose None to process continuously while On."
         } else {
             "Choose the recording device your other app uses, or None to process continuously while On."
         };
@@ -698,7 +698,6 @@ impl NoiseTrim {
                 .iter()
                 .find(|endpoint| endpoint.id == *id)
                 .map_or("Unavailable listener", |endpoint| endpoint.name.as_str()),
-            Listener::Continuous if cfg!(target_os = "windows") => "Choose listener",
             Listener::Continuous => "None",
         };
         let mut selected = current.clone();
@@ -709,7 +708,6 @@ impl NoiseTrim {
                     .truncate()
                     .width(width)
                     .show_ui(ui, |ui| {
-                        #[cfg(not(target_os = "windows"))]
                         ui.selectable_value(&mut selected, Listener::Continuous, "None");
                         for endpoint in devices {
                             if preferences.input.as_ref() != Some(&endpoint.id) {
